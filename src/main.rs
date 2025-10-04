@@ -1,10 +1,13 @@
+// pull in anyhow for ergonomic error handling and Result shorthand
 use anyhow::{bail, ensure, Context, Result};
+// standard library imports for conversions, environment args, filesystem, and IO helpers
 use std::convert::TryFrom;
 use std::env;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+// core layout constants lifted from the SQLite file format documentation
 const HEADER_LEN: usize = 100;
 const PAGE_SIZE_OFF: (usize, usize) = (16, 17);
 const BTREE_HEADER_LEN: usize = 8;
@@ -13,13 +16,18 @@ const CELL_POINTER_ENTRY_LEN: usize = 2;
 const SCHEMA_BTREE_HEADER_OFF: usize = HEADER_LEN;
 const SCHEMA_CELL_POINTER_ARRAY_OFF: usize = SCHEMA_BTREE_HEADER_OFF + BTREE_HEADER_LEN;
 const VARINT_MAX_BYTES: usize = 9;
+// leaf table pages carry the 0x0D flag according to the spec
 const TABLE_LEAF_PAGE_FLAG: u8 = 0x0D;
 
+// model one row inside sqlite_schema with the bits we need downstream
+#[derive(Clone, Debug)]
 struct SchemaEntry {
     tbl_name: String,
     root_page: u32,
+    sql: Option<String>,
 }
 
+// wrapper around the database file with cached header state and helper methods
 struct Database {
     file: File,
     page_size: usize,
@@ -28,6 +36,7 @@ struct Database {
 }
 
 impl Database {
+    // construct a Database by opening the file, reading the header, and caching page 1
     fn open(path: &Path) -> Result<Self> {
         let mut file = open_db(path)?;
         let header = read_db_header(&mut file)?;
@@ -47,20 +56,34 @@ impl Database {
         })
     }
 
+    // simple getter for the cached page size
     fn page_size(&self) -> usize {
         self.page_size
     }
 
+    // slice out the b-tree header that sits after the file header on page 1
     fn schema_header(&self) -> &[u8] {
         &self.schema_page[SCHEMA_BTREE_HEADER_OFF..SCHEMA_BTREE_HEADER_OFF + BTREE_HEADER_LEN]
     }
 
+    // page 1 has an extra 100-byte file header, so table header starts later; others begin at 0
+    fn btree_header_offset(&self, page_number: u32) -> usize {
+        if page_number == 1 {
+            SCHEMA_BTREE_HEADER_OFF
+        } else {
+            0
+        }
+    }
+
+    // cell pointer array immediately follows the b-tree header regardless of page
+    fn cell_pointer_array_offset(&self, page_number: u32) -> usize {
+        self.btree_header_offset(page_number) + BTREE_HEADER_LEN
+    }
+
+    // walk the schema page and collect table metadata for downstream queries
     fn schema_entries(&self) -> Result<Vec<SchemaEntry>> {
         ensure!(
-            self.schema_page
-                .get(SCHEMA_BTREE_HEADER_OFF)
-                .copied()
-                == Some(TABLE_LEAF_PAGE_FLAG),
+            self.schema_page.get(SCHEMA_BTREE_HEADER_OFF).copied() == Some(TABLE_LEAF_PAGE_FLAG),
             "Schema root page is not a table leaf"
         );
 
@@ -74,8 +97,10 @@ impl Database {
             "schema leaf cell count",
         )?);
 
+        // accumulate all rows that describe user tables
         let mut entries = Vec::new();
         for i in 0..cell_count {
+            // each cell pointer is a 2-byte big-endian offset into the page body
             let pointer_index = SCHEMA_CELL_POINTER_ARRAY_OFF + i * CELL_POINTER_ENTRY_LEN;
             let cell_offset_bytes = self
                 .schema_page
@@ -87,9 +112,10 @@ impl Database {
                     .context("Cell pointer length mismatch")?,
             ));
 
+            // Read payload size and skip rowid to reach the record body.
             let payload_size_info = parse_varint(&self.schema_page, cell_offset)?;
-            let payload_size = usize::try_from(payload_size_info.value)
-                .context("Payload size exceeds usize")?;
+            let payload_size =
+                usize::try_from(payload_size_info.value).context("Payload size exceeds usize")?;
 
             let rowid_info = parse_varint(&self.schema_page, payload_size_info.next)?;
             let payload_start = rowid_info.next;
@@ -101,19 +127,26 @@ impl Database {
                 .get(payload_start..payload_end)
                 .with_context(|| format!("Cell payload {} exceeds page bounds", i))?;
 
+            // record headers begin with their own length in bytes
             let header_size_info = parse_varint(payload, 0)?;
             let header_size = usize::try_from(header_size_info.value)
                 .context("Record header size exceeds usize")?;
-            ensure!(header_size <= payload.len(), "Record header larger than payload");
+            ensure!(
+                header_size <= payload.len(),
+                "Record header larger than payload"
+            );
 
+            // traverse the header varints to capture the handful of fields we care about
             let mut header_cursor = header_size_info.next;
             let mut value_offset = header_size;
             let mut record_type: Option<String> = None;
             let mut table_name: Option<String> = None;
             let mut root_page: Option<u32> = None;
+            let mut sql: Option<String> = None;
             let mut column_index = 0usize;
 
             while header_cursor < header_size {
+                // each serial type describes both the value kind and its byte length
                 let serial_info = parse_varint(payload, header_cursor)?;
                 header_cursor = serial_info.next;
 
@@ -135,6 +168,9 @@ impl Database {
                     3 => {
                         root_page = Some(read_root_page(serial_info.value, length, value_bytes)?);
                     }
+                    4 if is_text_serial(serial_info.value) => {
+                        sql = Some(read_text(value_bytes)?);
+                    }
                     _ => {}
                 }
 
@@ -147,6 +183,7 @@ impl Database {
                     entries.push(SchemaEntry {
                         tbl_name: name,
                         root_page: root,
+                        sql,
                     });
                 }
             }
@@ -156,6 +193,7 @@ impl Database {
         Ok(entries)
     }
 
+    // seek to an arbitrary page and return its raw bytes, reusing cached page 1 when possible
     fn read_page(&mut self, page_number: u32) -> Result<Vec<u8>> {
         ensure!(page_number >= 1, "Invalid page number: {}", page_number);
         if page_number == 1 {
@@ -178,17 +216,79 @@ impl Database {
         Ok(page)
     }
 
-    fn count_table_rows(&mut self, root_page: u32) -> Result<usize> {
+    // scan a leaf table page and pull the requested column value out of every cell
+    fn select_column_values(&mut self, root_page: u32, column_index: usize) -> Result<Vec<Value>> {
         ensure!(root_page >= 1, "Invalid root page: {}", root_page);
         let page = self.read_page(root_page)?;
+        let header_offset = self.btree_header_offset(root_page);
         ensure!(
-            page.first().copied() == Some(TABLE_LEAF_PAGE_FLAG),
+            page.get(header_offset).copied() == Some(TABLE_LEAF_PAGE_FLAG),
             "Root page {} is not a table leaf page",
             root_page
         );
+
+        let cell_count_offsets = (
+            header_offset + BTREE_HEADER_CELL_COUNT_OFF.0,
+            header_offset + BTREE_HEADER_CELL_COUNT_OFF.1,
+        );
         let cell_count = usize::from(read_u16_be(
             &page,
-            BTREE_HEADER_CELL_COUNT_OFF,
+            cell_count_offsets,
+            "table leaf cell count",
+        )?);
+        let pointer_array_start = self.cell_pointer_array_offset(root_page);
+
+        // emit each row after converting the target column into a Value
+        let mut values = Vec::new();
+        for i in 0..cell_count {
+            let pointer_index = pointer_array_start + i * CELL_POINTER_ENTRY_LEN;
+            let cell_offset_bytes = page
+                .get(pointer_index..pointer_index + CELL_POINTER_ENTRY_LEN)
+                .with_context(|| format!("cell pointer {} out of range", i))?;
+            let cell_offset = usize::from(u16::from_be_bytes(
+                cell_offset_bytes
+                    .try_into()
+                    .context("Cell pointer length mismatch")?,
+            ));
+
+            let payload_size_info = parse_varint(&page, cell_offset)?;
+            let payload_size =
+                usize::try_from(payload_size_info.value).context("Payload size exceeds usize")?;
+
+            let rowid_info = parse_varint(&page, payload_size_info.next)?;
+            let payload_start = rowid_info.next;
+            let payload_end = payload_start
+                .checked_add(payload_size)
+                .context("Cell payload range overflow")?;
+            let payload = page
+                .get(payload_start..payload_end)
+                .with_context(|| format!("Cell payload {} exceeds page bounds", i))?;
+
+            let value = read_column_from_payload(payload, column_index)
+                .with_context(|| format!("read column {} in cell {}", column_index, i))?;
+            values.push(value);
+        }
+
+        Ok(values)
+    }
+
+    // count the number of cells on a table leaf page as a proxy for row count
+    fn count_table_rows(&mut self, root_page: u32) -> Result<usize> {
+        ensure!(root_page >= 1, "Invalid root page: {}", root_page);
+        let page = self.read_page(root_page)?;
+        let header_offset = self.btree_header_offset(root_page);
+        ensure!(
+            page.get(header_offset).copied() == Some(TABLE_LEAF_PAGE_FLAG),
+            "Root page {} is not a table leaf page",
+            root_page
+        );
+        let cell_count_offsets = (
+            header_offset + BTREE_HEADER_CELL_COUNT_OFF.0,
+            header_offset + BTREE_HEADER_CELL_COUNT_OFF.1,
+        );
+        let cell_count = usize::from(read_u16_be(
+            &page,
+            cell_count_offsets,
             "table leaf cell count",
         )?);
         Ok(cell_count)
@@ -196,17 +296,22 @@ impl Database {
 }
 
 fn main() -> Result<()> {
+    // collect all CLI args up front so we can reuse them later
     let args = env::args_os().collect::<Vec<_>>();
 
+    // first positional argument is the database path
     let db_path = args.get(1).context("Missing <database path>")?;
     let db_path = PathBuf::from(db_path);
+    // second positional argument is either a dot command or a simple SELECT
     let command = args.get(2).context("Missing <command>")?;
     let command = command.to_str().context("Command must be valid UTF-8")?;
 
+    // keep the database handle around for whichever command we execute
     let mut db = Database::open(&db_path)?;
 
     match command {
         ".dbinfo" => {
+            // report the basic header info reused by the dot command stage
             let page_size = db.page_size();
             let number_of_tables = read_u16_be(
                 db.schema_header(),
@@ -218,6 +323,7 @@ fn main() -> Result<()> {
             println!("number of tables: {}", number_of_tables);
         }
         ".tables" => {
+            // reuse cached schema entries and filter out internal sqlite_ tables
             let mut tables = db
                 .schema_entries()?
                 .into_iter()
@@ -228,14 +334,42 @@ fn main() -> Result<()> {
             println!("{}", tables.join(" "));
         }
         _ => {
+            // handle SELECT COUNT(*) queries
             if let Some(table_name) = parse_count_query(command) {
                 let entry = db
                     .schema_entries()?
                     .into_iter()
-                    .find(|schema| schema.tbl_name == table_name)
+                    .find(|schema| schema.tbl_name.eq_ignore_ascii_case(&table_name))
                     .with_context(|| format!("table '{}' not found", table_name))?;
                 let count = db.count_table_rows(entry.root_page)?;
                 println!("{}", count);
+            // interpret basic SELECT column queries for this stage
+            } else if let Some(query) = parse_select_query(command) {
+                let entry = db
+                    .schema_entries()?
+                    .into_iter()
+                    .find(|schema| schema.tbl_name.eq_ignore_ascii_case(&query.table))
+                    .with_context(|| format!("table '{}' not found", query.table))?;
+                let sql = entry
+                    .sql
+                    .as_deref()
+                    .context("table schema missing SQL definition")?;
+                // parse the CREATE TABLE statement to learn column ordering
+                let columns = parse_table_columns(sql)?;
+                let column_index = columns
+                    .iter()
+                    .position(|col| col.eq_ignore_ascii_case(&query.column))
+                    .with_context(|| {
+                        format!(
+                            "column '{}' not found in table '{}'",
+                            query.column, entry.tbl_name
+                        )
+                    })?;
+                let values = db.select_column_values(entry.root_page, column_index)?;
+                // print each row in the order they appear in the leaf page
+                for value in values {
+                    println!("{}", value_to_string(&value));
+                }
             } else {
                 bail!("Missing or invalid command passed: {}", command);
             }
@@ -245,6 +379,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+// helper to read two-byte big-endian integers with contextual errors
 fn read_u16_be(data: &[u8], offsets: (usize, usize), label: &str) -> Result<u16> {
     let high = data
         .get(offsets.0)
@@ -257,6 +392,7 @@ fn read_u16_be(data: &[u8], offsets: (usize, usize), label: &str) -> Result<u16>
     Ok(u16::from_be_bytes([high, low]))
 }
 
+// convert SQLite serial type codes into payload lengths per the file format table
 fn serial_type_length(serial: u64) -> Result<usize> {
     let length = match serial {
         0 => 0,
@@ -277,18 +413,22 @@ fn serial_type_length(serial: u64) -> Result<usize> {
     Ok(length)
 }
 
+// identify the set of serial values that encode text
 fn is_text_serial(serial: u64) -> bool {
     serial >= 13 && serial % 2 == 1
 }
 
+// convenience for turning UTF-8 payloads into owned strings
 fn read_text(bytes: &[u8]) -> Result<String> {
     Ok(std::str::from_utf8(bytes)?.to_string())
 }
 
+// thin wrapper that just decorates File::open with context
 fn open_db(path: &Path) -> Result<File> {
     File::open(path).with_context(|| format!("open {}", path.display()))
 }
 
+// fetch the first 100 bytes of the database file which make up the file header
 fn read_db_header(file: &mut File) -> Result<[u8; HEADER_LEN]> {
     let mut header = [0u8; HEADER_LEN];
     file.read_exact(&mut header)
@@ -296,12 +436,14 @@ fn read_db_header(file: &mut File) -> Result<[u8; HEADER_LEN]> {
     Ok(header)
 }
 
+// SQLite varints are at most 9 bytes long; capture both value and cursor advance
 #[derive(Debug, Clone, Copy)]
 struct Varint {
     value: u64,
     next: usize,
 }
 
+// read a varint from the given offset, enforcing the 9-byte limit
 fn parse_varint(data: &[u8], start: usize) -> Result<Varint> {
     let mut value = 0u64;
     let mut position = start;
@@ -332,13 +474,115 @@ fn parse_varint(data: &[u8], start: usize) -> Result<Varint> {
     bail!("Varint is too long");
 }
 
+// friendly enum for decoded SQLite values so higher-level code can format them easily
+#[derive(Debug, Clone)]
+enum Value {
+    Null,
+    Integer(i64),
+    Float(f64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+// given a record payload, walk the header and extract the requested column
+fn read_column_from_payload(payload: &[u8], target_index: usize) -> Result<Value> {
+    let header_size_info = parse_varint(payload, 0)?;
+    let header_size =
+        usize::try_from(header_size_info.value).context("Record header size exceeds usize")?;
+    ensure!(
+        header_size <= payload.len(),
+        "Record header larger than payload"
+    );
+
+    let mut header_cursor = header_size_info.next;
+    let mut value_offset = header_size;
+    let mut column_index = 0usize;
+
+    while header_cursor < header_size {
+        let serial_info = parse_varint(payload, header_cursor)?;
+        header_cursor = serial_info.next;
+
+        let length = serial_type_length(serial_info.value)?;
+        let value_end = value_offset
+            .checked_add(length)
+            .context("Column value range overflow")?;
+        let value_bytes = payload
+            .get(value_offset..value_end)
+            .with_context(|| format!("column {} exceeds payload bounds", column_index))?;
+
+        if column_index == target_index {
+            return decode_value(serial_info.value, value_bytes);
+        }
+
+        value_offset = value_end;
+        column_index += 1;
+    }
+
+    bail!("Column index {} out of bounds", target_index)
+}
+
+// translate a serial type plus raw bytes into a typed Value
+fn decode_value(serial: u64, bytes: &[u8]) -> Result<Value> {
+    let value = match serial {
+        0 => Value::Null,
+        1..=6 => Value::Integer(decode_signed_integer(bytes)),
+        7 => {
+            ensure!(bytes.len() == 8, "Floating point value must be 8 bytes");
+            let array: [u8; 8] = bytes
+                .try_into()
+                .expect("length already validated to 8 bytes");
+            Value::Float(f64::from_bits(u64::from_be_bytes(array)))
+        }
+        8 => Value::Integer(0),
+        9 => Value::Integer(1),
+        s if s >= 12 && s % 2 == 0 => Value::Blob(bytes.to_vec()),
+        s if s >= 13 => {
+            let text = std::str::from_utf8(bytes).context("Invalid UTF-8 in text value")?;
+            Value::Text(text.to_string())
+        }
+        _ => bail!("Unsupported serial type {}", serial),
+    };
+    Ok(value)
+}
+
+// SQLite integers are stored big-endian with sign extension handled manually here
+fn decode_signed_integer(bytes: &[u8]) -> i64 {
+    let mut value = 0i64;
+    for &b in bytes {
+        value = (value << 8) | i64::from(b);
+    }
+    let shift = (8 - bytes.len()) * 8;
+    (value << shift) >> shift
+}
+
+// render values into user-facing strings the same way sqlite3 CLI would
+fn value_to_string(value: &Value) -> String {
+    match value {
+        Value::Null => "NULL".to_string(),
+        Value::Integer(i) => i.to_string(),
+        Value::Float(f) => {
+            let mut s = f.to_string();
+            if s.contains('.') {
+                while s.ends_with('0') {
+                    s.pop();
+                }
+                if s.ends_with('.') {
+                    s.push('0');
+                }
+            }
+            s
+        }
+        Value::Text(s) => s.clone(),
+        Value::Blob(bytes) => bytes.iter().map(|b| format!("{:02x}", b)).collect(),
+    }
+}
+
+// parse the rootpage column which is stored as a small integer within sqlite_schema
 fn read_root_page(serial: u64, length: usize, bytes: &[u8]) -> Result<u32> {
     ensure!(bytes.len() == length, "Root page length mismatch");
 
     let value = match serial {
-        1..=6 => bytes
-            .iter()
-            .fold(0u64, |acc, &b| (acc << 8) | u64::from(b)),
+        1..=6 => bytes.iter().fold(0u64, |acc, &b| (acc << 8) | u64::from(b)),
         8 => 0,
         9 => 1,
         _ => bail!("Unsupported serial type {} for root page", serial),
@@ -347,6 +591,7 @@ fn read_root_page(serial: u64, length: usize, bytes: &[u8]) -> Result<u32> {
     u32::try_from(value).context("Root page exceeds u32")
 }
 
+// TEMPORARY very small ad-hoc parser that recognizes SELECT COUNT(*) FROM table
 fn parse_count_query(query: &str) -> Option<String> {
     let parts: Vec<_> = query.split_whitespace().collect();
     if parts.len() < 4 {
@@ -361,9 +606,141 @@ fn parse_count_query(query: &str) -> Option<String> {
     if !parts[2].eq_ignore_ascii_case("FROM") {
         return None;
     }
-    let table = parts[3].trim_end_matches(';');
+    let table = normalize_identifier(parts[3]);
     if table.is_empty() {
         return None;
     }
-    Some(table.to_string())
+    Some(table)
+}
+
+// capture the column and table names for simple SELECT statements handled in this stage
+#[derive(Debug)]
+struct SelectQuery {
+    column: String,
+    table: String,
+}
+
+// TEMPORARY recognize SELECT <column> FROM <table> while ignoring COUNT(*) which is handled elsewhere
+fn parse_select_query(query: &str) -> Option<SelectQuery> {
+    let parts: Vec<_> = query.split_whitespace().collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    if !parts[0].eq_ignore_ascii_case("SELECT") {
+        return None;
+    }
+    if parts[1].eq_ignore_ascii_case("COUNT(*)") {
+        return None;
+    }
+    if !parts[2].eq_ignore_ascii_case("FROM") {
+        return None;
+    }
+    let column = normalize_identifier(parts[1]);
+    let table = normalize_identifier(parts[3]);
+    if column.is_empty() || table.is_empty() {
+        return None;
+    }
+    Some(SelectQuery { column, table })
+}
+
+// split a CREATE TABLE statement, returning column names in declaration order
+fn parse_table_columns(sql: &str) -> Result<Vec<String>> {
+    let create_upper = sql.trim_start();
+    ensure!(
+        create_upper
+            .to_ascii_uppercase()
+            .starts_with("CREATE TABLE"),
+        "SQL definition is not a CREATE TABLE statement"
+    );
+
+    let open_paren = sql
+        .find('(')
+        .context("CREATE TABLE statement missing opening parenthesis")?;
+    let mut depth = 0usize;
+    let mut close_paren = None;
+    for (idx, ch) in sql.char_indices().skip(open_paren + 1) {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 {
+                    close_paren = Some(idx);
+                    break;
+                } else {
+                    depth -= 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let close_paren = close_paren.context("CREATE TABLE statement missing closing parenthesis")?;
+    let content = &sql[open_paren + 1..close_paren];
+
+    let mut columns = Vec::new();
+    let mut current = String::new();
+    let mut inner_depth = 0usize;
+    for ch in content.chars() {
+        match ch {
+            '(' => {
+                inner_depth += 1;
+                current.push(ch);
+            }
+            ')' => {
+                if inner_depth > 0 {
+                    inner_depth -= 1;
+                }
+                current.push(ch);
+            }
+            ',' if inner_depth == 0 => {
+                if let Some(name) = parse_column_def(&current)? {
+                    columns.push(name);
+                }
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+
+    if let Some(name) = parse_column_def(&current)? {
+        columns.push(name);
+    }
+
+    Ok(columns)
+}
+
+// interpret one column definition, filtering out table-level constraints we don’t support here
+fn parse_column_def(def: &str) -> Result<Option<String>> {
+    let trimmed = def.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let mut tokens = trimmed.split_whitespace();
+    let first = tokens.next().unwrap_or("");
+    if is_table_constraint(first) {
+        return Ok(None);
+    }
+    Ok(Some(normalize_identifier(first)))
+}
+
+// SQLite allows table constraints after the column list; skip those tokens
+fn is_table_constraint(token: &str) -> bool {
+    let upper = token.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CONSTRAINT" | "PRIMARY" | "UNIQUE" | "FOREIGN" | "CHECK"
+    )
+}
+
+// normalize identifiers by removing quotes/brackets and trimming trailing semicolons
+fn normalize_identifier(token: &str) -> String {
+    let trimmed = token.trim().trim_end_matches(';');
+    let stripped_quotes = trimmed.trim_matches(|c| c == '"' || c == '\'' || c == '`');
+    if let Some(stripped) = stripped_quotes
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+    {
+        stripped.trim().to_string()
+    } else {
+        stripped_quotes.trim().to_string()
+    }
 }

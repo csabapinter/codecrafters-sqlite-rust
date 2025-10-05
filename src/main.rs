@@ -112,7 +112,7 @@ impl Database {
                     .context("Cell pointer length mismatch")?,
             ));
 
-            // Read payload size and skip rowid to reach the record body.
+            // read payload size and skip rowid to reach the record body
             let payload_size_info = parse_varint(&self.schema_page, cell_offset)?;
             let payload_size =
                 usize::try_from(payload_size_info.value).context("Payload size exceeds usize")?;
@@ -216,8 +216,8 @@ impl Database {
         Ok(page)
     }
 
-    // scan a leaf table page and pull the requested column value out of every cell
-    fn select_column_values(&mut self, root_page: u32, column_index: usize) -> Result<Vec<Value>> {
+    // scan a leaf table page and return each requested column for every row
+    fn select_rows(&mut self, root_page: u32, column_indices: &[usize]) -> Result<Vec<Vec<Value>>> {
         ensure!(root_page >= 1, "Invalid root page: {}", root_page);
         let page = self.read_page(root_page)?;
         let header_offset = self.btree_header_offset(root_page);
@@ -238,8 +238,8 @@ impl Database {
         )?);
         let pointer_array_start = self.cell_pointer_array_offset(root_page);
 
-        // emit each row after converting the target column into a Value
-        let mut values = Vec::new();
+        // capture each row as a Vec<Value> matching the requested column order
+        let mut rows = Vec::new();
         for i in 0..cell_count {
             let pointer_index = pointer_array_start + i * CELL_POINTER_ENTRY_LEN;
             let cell_offset_bytes = page
@@ -264,12 +264,13 @@ impl Database {
                 .get(payload_start..payload_end)
                 .with_context(|| format!("Cell payload {} exceeds page bounds", i))?;
 
-            let value = read_column_from_payload(payload, column_index)
-                .with_context(|| format!("read column {} in cell {}", column_index, i))?;
-            values.push(value);
+            // decode only the columns the query asked for, preserving request order
+            let values = read_columns_from_payload(payload, column_indices)
+                .with_context(|| format!("read columns {:?} in cell {}", column_indices, i))?;
+            rows.push(values);
         }
 
-        Ok(values)
+        Ok(rows)
     }
 
     // count the number of cells on a table leaf page as a proxy for row count
@@ -356,19 +357,31 @@ fn main() -> Result<()> {
                     .context("table schema missing SQL definition")?;
                 // parse the CREATE TABLE statement to learn column ordering
                 let columns = parse_table_columns(sql)?;
-                let column_index = columns
-                    .iter()
-                    .position(|col| col.eq_ignore_ascii_case(&query.column))
-                    .with_context(|| {
-                        format!(
-                            "column '{}' not found in table '{}'",
-                            query.column, entry.tbl_name
-                        )
-                    })?;
-                let values = db.select_column_values(entry.root_page, column_index)?;
+                // resolve each requested column name to its ordinal inside the table definition
+                let mut column_indices = Vec::with_capacity(query.columns.len());
+                for column in &query.columns {
+                    let index = columns
+                        .iter()
+                        .position(|col| col.eq_ignore_ascii_case(column))
+                        .with_context(|| {
+                            format!(
+                                "column '{}' not found in table '{}'",
+                                column, entry.tbl_name
+                            )
+                        })?;
+                    column_indices.push(index);
+                }
+                // read every row from the root page using the resolved column positions
+                let rows = db.select_rows(entry.root_page, &column_indices)?;
                 // print each row in the order they appear in the leaf page
-                for value in values {
-                    println!("{}", value_to_string(&value));
+                for row in rows {
+                    let rendered = row
+                        // format each value once so we can join with the sqlite-style pipe separator
+                        .iter()
+                        .map(value_to_string)
+                        .collect::<Vec<_>>()
+                        .join("|");
+                    println!("{}", rendered);
                 }
             } else {
                 bail!("Missing or invalid command passed: {}", command);
@@ -484,8 +497,12 @@ enum Value {
     Blob(Vec<u8>),
 }
 
-// given a record payload, walk the header and extract the requested column
-fn read_column_from_payload(payload: &[u8], target_index: usize) -> Result<Value> {
+// parse the record header once and pull multiple column values by index
+fn read_columns_from_payload(payload: &[u8], column_indices: &[usize]) -> Result<Vec<Value>> {
+    if column_indices.is_empty() {
+        return Ok(Vec::new());
+    }
+
     let header_size_info = parse_varint(payload, 0)?;
     let header_size =
         usize::try_from(header_size_info.value).context("Record header size exceeds usize")?;
@@ -496,6 +513,9 @@ fn read_column_from_payload(payload: &[u8], target_index: usize) -> Result<Value
 
     let mut header_cursor = header_size_info.next;
     let mut value_offset = header_size;
+    // collect serial type codes and byte ranges so we can answer arbitrary column lookups
+    let mut serial_codes = Vec::new();
+    let mut value_ranges = Vec::new();
     let mut column_index = 0usize;
 
     while header_cursor < header_size {
@@ -506,19 +526,36 @@ fn read_column_from_payload(payload: &[u8], target_index: usize) -> Result<Value
         let value_end = value_offset
             .checked_add(length)
             .context("Column value range overflow")?;
-        let value_bytes = payload
+        // just touching the slice validates bounds without cloning the data yet
+        payload
             .get(value_offset..value_end)
             .with_context(|| format!("column {} exceeds payload bounds", column_index))?;
 
-        if column_index == target_index {
-            return decode_value(serial_info.value, value_bytes);
-        }
+        serial_codes.push(serial_info.value);
+        value_ranges.push((value_offset, value_end));
 
         value_offset = value_end;
         column_index += 1;
     }
 
-    bail!("Column index {} out of bounds", target_index)
+    // bail early if any requested column is beyond the number of columns in the record
+    if let Some(max_index) = column_indices.iter().copied().max() {
+        ensure!(
+            max_index < serial_codes.len(),
+            "Column index {} out of bounds",
+            max_index
+        );
+    }
+
+    // now decode each requested column in order and return the values in a flat Vec
+    let mut values = Vec::with_capacity(column_indices.len());
+    for &index in column_indices {
+        let (start, end) = value_ranges[index];
+        let value_bytes = &payload[start..end];
+        values.push(decode_value(serial_codes[index], value_bytes)?);
+    }
+
+    Ok(values)
 }
 
 // translate a serial type plus raw bytes into a typed Value
@@ -591,7 +628,7 @@ fn read_root_page(serial: u64, length: usize, bytes: &[u8]) -> Result<u32> {
     u32::try_from(value).context("Root page exceeds u32")
 }
 
-// TEMPORARY very small ad-hoc parser that recognizes SELECT COUNT(*) FROM table
+// very small ad-hoc parser that recognizes select count(*) from table
 fn parse_count_query(query: &str) -> Option<String> {
     let parts: Vec<_> = query.split_whitespace().collect();
     if parts.len() < 4 {
@@ -616,11 +653,11 @@ fn parse_count_query(query: &str) -> Option<String> {
 // capture the column and table names for simple SELECT statements handled in this stage
 #[derive(Debug)]
 struct SelectQuery {
-    column: String,
+    columns: Vec<String>,
     table: String,
 }
 
-// TEMPORARY recognize SELECT <column> FROM <table> while ignoring COUNT(*) which is handled elsewhere
+// recognize select <column> from <table> while ignoring count(*) which is handled elsewhere
 fn parse_select_query(query: &str) -> Option<SelectQuery> {
     let parts: Vec<_> = query.split_whitespace().collect();
     if parts.len() < 4 {
@@ -632,15 +669,29 @@ fn parse_select_query(query: &str) -> Option<SelectQuery> {
     if parts[1].eq_ignore_ascii_case("COUNT(*)") {
         return None;
     }
-    if !parts[2].eq_ignore_ascii_case("FROM") {
+    let from_index = parts
+        .iter()
+        .position(|token| token.eq_ignore_ascii_case("FROM"))?;
+    if from_index < 2 {
         return None;
     }
-    let column = normalize_identifier(parts[1]);
-    let table = normalize_identifier(parts[3]);
-    if column.is_empty() || table.is_empty() {
+    let table_token = parts.get(from_index + 1)?;
+    let table = normalize_identifier(table_token);
+    if table.is_empty() {
         return None;
     }
-    Some(SelectQuery { column, table })
+    // glue tokens between select and from back into the original comma-separated list
+    let column_tokens = &parts[1..from_index];
+    let column_spec = column_tokens.join(" ");
+    let columns = column_spec
+        .split(',')
+        .map(normalize_identifier)
+        .filter(|name| !name.is_empty())
+        .collect::<Vec<_>>();
+    if columns.is_empty() {
+        return None;
+    }
+    Some(SelectQuery { columns, table })
 }
 
 // split a CREATE TABLE statement, returning column names in declaration order

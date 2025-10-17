@@ -1,6 +1,7 @@
 // pull in anyhow for ergonomic error handling and Result shorthand
 use anyhow::{bail, ensure, Context, Result};
 // standard library imports for conversions, environment args, filesystem, and IO helpers
+use std::collections::HashMap;
 use std::convert::TryFrom;
 use std::env;
 use std::fs::File;
@@ -346,20 +347,29 @@ fn main() -> Result<()> {
                 println!("{}", count);
             // interpret basic SELECT column queries for this stage
             } else if let Some(query) = parse_select_query(command) {
+                let SelectQuery {
+                    columns: select_columns,
+                    table: table_name,
+                    filter,
+                } = query;
+
                 let entry = db
                     .schema_entries()?
                     .into_iter()
-                    .find(|schema| schema.tbl_name.eq_ignore_ascii_case(&query.table))
-                    .with_context(|| format!("table '{}' not found", query.table))?;
+                    .find(|schema| schema.tbl_name.eq_ignore_ascii_case(&table_name))
+                    .with_context(|| format!("table '{}' not found", table_name))?;
                 let sql = entry
                     .sql
                     .as_deref()
                     .context("table schema missing SQL definition")?;
                 // parse the CREATE TABLE statement to learn column ordering
                 let columns = parse_table_columns(sql)?;
-                // resolve each requested column name to its ordinal inside the table definition
-                let mut column_indices = Vec::with_capacity(query.columns.len());
-                for column in &query.columns {
+
+                // dedupe requested indices so we decode each column at most once
+                let mut requested_indices = Vec::new();
+                let mut index_positions = HashMap::new();
+                let mut select_positions = Vec::with_capacity(select_columns.len());
+                for column in &select_columns {
                     let index = columns
                         .iter()
                         .position(|col| col.eq_ignore_ascii_case(column))
@@ -369,19 +379,50 @@ fn main() -> Result<()> {
                                 column, entry.tbl_name
                             )
                         })?;
-                    column_indices.push(index);
+                    let position = *index_positions.entry(index).or_insert_with(|| {
+                        let pos = requested_indices.len();
+                        requested_indices.push(index);
+                        pos
+                    });
+                    select_positions.push(position);
                 }
+
+                let filter_info: Option<(usize, Literal)> = if let Some(filter_clause) = filter {
+                    let index = columns
+                        .iter()
+                        .position(|col| col.eq_ignore_ascii_case(&filter_clause.column))
+                        .with_context(|| {
+                            format!(
+                                "column '{}' not found in table '{}'",
+                                filter_clause.column, entry.tbl_name
+                            )
+                        })?;
+                    let position = *index_positions.entry(index).or_insert_with(|| {
+                        let pos = requested_indices.len();
+                        requested_indices.push(index);
+                        pos
+                    });
+                    Some((position, filter_clause.value))
+                } else {
+                    None
+                };
+
                 // read every row from the root page using the resolved column positions
-                let rows = db.select_rows(entry.root_page, &column_indices)?;
+                let rows = db.select_rows(entry.root_page, &requested_indices)?;
+
                 // print each row in the order they appear in the leaf page
                 for row in rows {
-                    let rendered = row
-                        // format each value once so we can join with the sqlite-style pipe separator
-                        .iter()
-                        .map(value_to_string)
-                        .collect::<Vec<_>>()
-                        .join("|");
-                    println!("{}", rendered);
+                    if let Some((filter_pos, literal)) = filter_info.as_ref() {
+                        if !value_matches_literal(&row[*filter_pos], literal) {
+                            continue;
+                        }
+                    }
+
+                    let mut rendered_cells = Vec::with_capacity(select_positions.len());
+                    for &pos in &select_positions {
+                        rendered_cells.push(value_to_string(&row[pos]));
+                    }
+                    println!("{}", rendered_cells.join("|"));
                 }
             } else {
                 bail!("Missing or invalid command passed: {}", command);
@@ -495,6 +536,13 @@ enum Value {
     Float(f64),
     Text(String),
     Blob(Vec<u8>),
+}
+
+// literal values that appear inside very small where clauses
+#[derive(Debug, Clone)]
+enum Literal {
+    Text(String),
+    Integer(i64),
 }
 
 // parse the record header once and pull multiple column values by index
@@ -650,11 +698,19 @@ fn parse_count_query(query: &str) -> Option<String> {
     Some(table)
 }
 
-// capture the column and table names for simple SELECT statements handled in this stage
+// capture the select list, target table, and optional where clause
 #[derive(Debug)]
 struct SelectQuery {
     columns: Vec<String>,
     table: String,
+    filter: Option<Filter>,
+}
+
+// represent a simple equality filter column = literal
+#[derive(Debug, Clone)]
+struct Filter {
+    column: String,
+    value: Literal,
 }
 
 // recognize select <column> from <table> while ignoring count(*) which is handled elsewhere
@@ -669,15 +725,26 @@ fn parse_select_query(query: &str) -> Option<SelectQuery> {
     if parts[1].eq_ignore_ascii_case("COUNT(*)") {
         return None;
     }
+
     let from_index = parts
         .iter()
         .position(|token| token.eq_ignore_ascii_case("FROM"))?;
     if from_index < 2 {
         return None;
     }
-    let table_token = parts.get(from_index + 1)?;
+
+    let where_index = parts
+        .iter()
+        .position(|token| token.eq_ignore_ascii_case("WHERE"));
+
+    let table_token_index = from_index + 1;
+    let table_token = parts.get(table_token_index)?;
     let table = normalize_identifier(table_token);
     if table.is_empty() {
+        return None;
+    }
+
+    if from_index <= 1 {
         return None;
     }
     // glue tokens between select and from back into the original comma-separated list
@@ -691,7 +758,11 @@ fn parse_select_query(query: &str) -> Option<SelectQuery> {
     if columns.is_empty() {
         return None;
     }
-    Some(SelectQuery { columns, table })
+
+    let filter = where_index
+        .and_then(|idx| parse_where_clause(&parts[idx + 1..]));
+
+    Some(SelectQuery { columns, table, filter })
 }
 
 // split a CREATE TABLE statement, returning column names in declaration order
@@ -793,5 +864,70 @@ fn normalize_identifier(token: &str) -> String {
         stripped.trim().to_string()
     } else {
         stripped_quotes.trim().to_string()
+    }
+}
+
+// parse a trivial where clause of the form column = literal
+fn parse_where_clause(tokens: &[&str]) -> Option<Filter> {
+    if tokens.is_empty() {
+        return None;
+    }
+    let clause = tokens.join(" ");
+    let mut parts = clause.splitn(2, '=');
+    let column_part = parts.next()?.trim();
+    let value_part = parts.next()?.trim();
+    if column_part.is_empty() || value_part.is_empty() {
+        return None;
+    }
+    let column = normalize_identifier(column_part);
+    if column.is_empty() {
+        return None;
+    }
+    let value = parse_literal(value_part)?;
+    Some(Filter { column, value })
+}
+
+// convert a literal token into a strongly typed literal
+fn parse_literal(token: &str) -> Option<Literal> {
+    let mut trimmed = token.trim();
+    if trimmed.ends_with(';') {
+        trimmed = trimmed[..trimmed.len() - 1].trim_end();
+    }
+
+    if trimmed.len() >= 2 {
+        if trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+            let inner = &trimmed[1..trimmed.len() - 1];
+            let text = inner.replace("''", "'");
+            return Some(Literal::Text(text));
+        }
+        if trimmed.starts_with('"') && trimmed.ends_with('"') {
+            let inner = &trimmed[1..trimmed.len() - 1];
+            let text = inner.replace("\"\"", "\"");
+            return Some(Literal::Text(text));
+        }
+    }
+
+    if let Ok(num) = trimmed.parse::<i64>() {
+        return Some(Literal::Integer(num));
+    }
+
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(Literal::Text(trimmed.to_string()))
+    }
+}
+
+// check whether a decoded value satisfies the literal equality predicate
+fn value_matches_literal(value: &Value, literal: &Literal) -> bool {
+    match (value, literal) {
+        (Value::Text(actual), Literal::Text(expected)) => actual == expected,
+        (Value::Integer(actual), Literal::Integer(expected)) => actual == expected,
+        (Value::Float(actual), Literal::Integer(expected)) => {
+            actual.fract() == 0.0 && (*expected as f64) == *actual
+        }
+        (Value::Integer(actual), Literal::Text(expected)) => actual.to_string() == *expected,
+        (Value::Float(_), Literal::Text(expected)) => value_to_string(value) == *expected,
+        _ => false,
     }
 }

@@ -214,17 +214,21 @@ impl Database {
     }
 
     // scan a table b-tree and return each requested column for every row
-    fn select_rows(&mut self, root_page: u32, column_indices: &[usize]) -> Result<Vec<Vec<Value>>> {
+    fn select_rows(
+        &mut self,
+        root_page: u32,
+        requested: &[RequestedColumn],
+    ) -> Result<Vec<Vec<Value>>> {
         ensure!(root_page >= 1, "Invalid root page: {}", root_page);
         let mut rows = Vec::new();
-        self.collect_rows(root_page, column_indices, &mut rows)?;
+        self.collect_rows(root_page, requested, &mut rows)?;
         Ok(rows)
     }
 
     fn collect_rows(
         &mut self,
         page_number: u32,
-        column_indices: &[usize],
+        requested: &[RequestedColumn],
         rows: &mut Vec<Vec<Value>>,
     ) -> Result<()> {
         let page = self.read_page(page_number)?;
@@ -248,11 +252,7 @@ impl Database {
             header_offset + BTREE_HEADER_CELL_COUNT_OFF.0,
             header_offset + BTREE_HEADER_CELL_COUNT_OFF.1,
         );
-        let cell_count = usize::from(read_u16_be(
-            &page,
-            cell_count_offsets,
-            "table cell count",
-        )?);
+        let cell_count = usize::from(read_u16_be(&page, cell_count_offsets, "table cell count")?);
 
         let pointer_array_start = header_offset + header_len;
 
@@ -283,9 +283,41 @@ impl Database {
                         .with_context(|| format!("Cell payload {} exceeds page bounds", i))?;
 
                     // decode only the columns the query asked for, preserving request order
-                    let values = read_columns_from_payload(payload, column_indices)
-                        .with_context(|| format!("read columns {:?} in cell {}", column_indices, i))?;
-                    rows.push(values);
+                    let mut row_values = vec![Value::Null; requested.len()];
+
+                    let mut payload_indices = Vec::new();
+                    let mut payload_positions = Vec::new();
+                    for (pos, req) in requested.iter().enumerate() {
+                        if !req.is_rowid_alias {
+                            payload_indices.push(req.index);
+                            payload_positions.push(pos);
+                        }
+                    }
+
+                    if !payload_indices.is_empty() {
+                        let payload_values = read_columns_from_payload(payload, &payload_indices)
+                            .with_context(|| {
+                            format!("read columns {:?} in cell {}", payload_indices, i)
+                        })?;
+                        for (value, pos) in payload_values
+                            .into_iter()
+                            .zip(payload_positions.into_iter())
+                        {
+                            row_values[pos] = value;
+                        }
+                    }
+
+                    if requested.iter().any(|req| req.is_rowid_alias) {
+                        let rowid_i64 =
+                            i64::try_from(rowid_info.value).context("rowid exceeds i64 range")?;
+                        for (pos, req) in requested.iter().enumerate() {
+                            if req.is_rowid_alias {
+                                row_values[pos] = Value::Integer(rowid_i64);
+                            }
+                        }
+                    }
+
+                    rows.push(row_values);
                 }
             }
             TABLE_INTERIOR_PAGE_FLAG => {
@@ -301,12 +333,13 @@ impl Database {
                     ));
 
                     let child_page = read_u32_be(&page, cell_offset, "table interior child page")?;
-                    self.collect_rows(child_page, column_indices, rows)?;
+                    self.collect_rows(child_page, requested, rows)?;
                 }
 
                 let right_child_offset = header_offset + BTREE_HEADER_LEN;
-                let right_child = read_u32_be(&page, right_child_offset, "table interior right child")?;
-                self.collect_rows(right_child, column_indices, rows)?;
+                let right_child =
+                    read_u32_be(&page, right_child_offset, "table interior right child")?;
+                self.collect_rows(right_child, requested, rows)?;
             }
             _ => unreachable!(),
         }
@@ -405,53 +438,60 @@ fn main() -> Result<()> {
                 // parse the CREATE TABLE statement to learn column ordering
                 let columns = parse_table_columns(sql)?;
 
-                // dedupe requested indices so we decode each column at most once
-                let mut requested_indices = Vec::new();
-                let mut index_positions = HashMap::new();
+                let mut requested_columns = Vec::<RequestedColumn>::new();
+                let mut index_positions: HashMap<usize, usize> = HashMap::new();
                 let mut select_positions = Vec::with_capacity(select_columns.len());
+
                 for column in &select_columns {
-                    let index = columns
+                    let (index, info) = columns
                         .iter()
-                        .position(|col| col.eq_ignore_ascii_case(column))
+                        .enumerate()
+                        .find(|(_, info)| info.name.eq_ignore_ascii_case(column))
                         .with_context(|| {
                             format!(
                                 "column '{}' not found in table '{}'",
                                 column, entry.tbl_name
                             )
                         })?;
-                    let position = *index_positions.entry(index).or_insert_with(|| {
-                        let pos = requested_indices.len();
-                        requested_indices.push(index);
+                    let pos = *index_positions.entry(index).or_insert_with(|| {
+                        let pos = requested_columns.len();
+                        requested_columns.push(RequestedColumn {
+                            index,
+                            is_rowid_alias: info.is_rowid_alias,
+                        });
                         pos
                     });
-                    select_positions.push(position);
+                    select_positions.push(pos);
                 }
 
                 let filter_info: Option<(usize, Literal)> = if let Some(filter_clause) = filter {
-                    let index = columns
+                    let (index, info) = columns
                         .iter()
-                        .position(|col| col.eq_ignore_ascii_case(&filter_clause.column))
+                        .enumerate()
+                        .find(|(_, info)| info.name.eq_ignore_ascii_case(&filter_clause.column))
                         .with_context(|| {
                             format!(
                                 "column '{}' not found in table '{}'",
                                 filter_clause.column, entry.tbl_name
                             )
                         })?;
-                    let position = *index_positions.entry(index).or_insert_with(|| {
-                        let pos = requested_indices.len();
-                        requested_indices.push(index);
+                    let pos = *index_positions.entry(index).or_insert_with(|| {
+                        let pos = requested_columns.len();
+                        requested_columns.push(RequestedColumn {
+                            index,
+                            is_rowid_alias: info.is_rowid_alias,
+                        });
                         pos
                     });
-                    Some((position, filter_clause.value))
+                    Some((pos, filter_clause.value))
                 } else {
                     None
                 };
 
                 // read every row from the root page using the resolved column positions
-                let rows = db.select_rows(entry.root_page, &requested_indices)?;
+                let rows = db.select_rows(entry.root_page, &requested_columns)?;
 
-                // print each row in the order they appear in the leaf page
-                for row in rows {
+                for row in rows.into_iter() {
                     if let Some((filter_pos, literal)) = filter_info.as_ref() {
                         if !value_matches_literal(&row[*filter_pos], literal) {
                             continue;
@@ -764,6 +804,20 @@ struct Filter {
     value: Literal,
 }
 
+// describe a column pulled from the CREATE TABLE statement
+#[derive(Debug, Clone)]
+struct ColumnInfo {
+    name: String,
+    is_rowid_alias: bool,
+}
+
+// track column indices we need to decode for a row
+#[derive(Debug, Clone, Copy)]
+struct RequestedColumn {
+    index: usize,
+    is_rowid_alias: bool,
+}
+
 // recognize select <column> from <table> while ignoring count(*) which is handled elsewhere
 fn parse_select_query(query: &str) -> Option<SelectQuery> {
     let parts: Vec<_> = query.split_whitespace().collect();
@@ -810,14 +864,17 @@ fn parse_select_query(query: &str) -> Option<SelectQuery> {
         return None;
     }
 
-    let filter = where_index
-        .and_then(|idx| parse_where_clause(&parts[idx + 1..]));
+    let filter = where_index.and_then(|idx| parse_where_clause(&parts[idx + 1..]));
 
-    Some(SelectQuery { columns, table, filter })
+    Some(SelectQuery {
+        columns,
+        table,
+        filter,
+    })
 }
 
-// split a CREATE TABLE statement, returning column names in declaration order
-fn parse_table_columns(sql: &str) -> Result<Vec<String>> {
+// split a CREATE TABLE statement, returning column metadata in declaration order
+fn parse_table_columns(sql: &str) -> Result<Vec<ColumnInfo>> {
     let create_upper = sql.trim_start();
     ensure!(
         create_upper
@@ -865,8 +922,8 @@ fn parse_table_columns(sql: &str) -> Result<Vec<String>> {
                 current.push(ch);
             }
             ',' if inner_depth == 0 => {
-                if let Some(name) = parse_column_def(&current)? {
-                    columns.push(name);
+                if let Some(info) = parse_column_def(&current)? {
+                    columns.push(info);
                 }
                 current.clear();
             }
@@ -874,15 +931,15 @@ fn parse_table_columns(sql: &str) -> Result<Vec<String>> {
         }
     }
 
-    if let Some(name) = parse_column_def(&current)? {
-        columns.push(name);
+    if let Some(info) = parse_column_def(&current)? {
+        columns.push(info);
     }
 
     Ok(columns)
 }
 
 // interpret one column definition, filtering out table-level constraints we don’t support here
-fn parse_column_def(def: &str) -> Result<Option<String>> {
+fn parse_column_def(def: &str) -> Result<Option<ColumnInfo>> {
     let trimmed = def.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -892,7 +949,36 @@ fn parse_column_def(def: &str) -> Result<Option<String>> {
     if is_table_constraint(first) {
         return Ok(None);
     }
-    Ok(Some(normalize_identifier(first)))
+    let name = normalize_identifier(first);
+
+    let remainder = trimmed[first.len()..].trim();
+    let remainder_tokens: Vec<String> = remainder
+        .split_whitespace()
+        .map(|tok| tok.trim_matches(|c: char| c == ',' || c == '(' || c == ')'))
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| tok.to_string())
+        .collect();
+    let upper_tokens: Vec<String> = remainder_tokens
+        .iter()
+        .map(|tok| tok.to_ascii_uppercase())
+        .collect();
+
+    let mut is_rowid_alias = false;
+    if let Some(first_type) = upper_tokens.get(0) {
+        if first_type == "INTEGER" {
+            for window in upper_tokens.windows(2) {
+                if window[0] == "PRIMARY" && window[1] == "KEY" {
+                    is_rowid_alias = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(Some(ColumnInfo {
+        name,
+        is_rowid_alias,
+    }))
 }
 
 // SQLite allows table constraints after the column list; skip those tokens

@@ -19,6 +19,7 @@ const SCHEMA_CELL_POINTER_ARRAY_OFF: usize = SCHEMA_BTREE_HEADER_OFF + BTREE_HEA
 const VARINT_MAX_BYTES: usize = 9;
 // leaf table pages carry the 0x0D flag according to the spec
 const TABLE_LEAF_PAGE_FLAG: u8 = 0x0D;
+const TABLE_INTERIOR_PAGE_FLAG: u8 = 0x05;
 
 // model one row inside sqlite_schema with the bits we need downstream
 #[derive(Clone, Debug)]
@@ -74,11 +75,6 @@ impl Database {
         } else {
             0
         }
-    }
-
-    // cell pointer array immediately follows the b-tree header regardless of page
-    fn cell_pointer_array_offset(&self, page_number: u32) -> usize {
-        self.btree_header_offset(page_number) + BTREE_HEADER_LEN
     }
 
     // walk the schema page and collect table metadata for downstream queries
@@ -217,16 +213,36 @@ impl Database {
         Ok(page)
     }
 
-    // scan a leaf table page and return each requested column for every row
+    // scan a table b-tree and return each requested column for every row
     fn select_rows(&mut self, root_page: u32, column_indices: &[usize]) -> Result<Vec<Vec<Value>>> {
         ensure!(root_page >= 1, "Invalid root page: {}", root_page);
-        let page = self.read_page(root_page)?;
-        let header_offset = self.btree_header_offset(root_page);
-        ensure!(
-            page.get(header_offset).copied() == Some(TABLE_LEAF_PAGE_FLAG),
-            "Root page {} is not a table leaf page",
-            root_page
-        );
+        let mut rows = Vec::new();
+        self.collect_rows(root_page, column_indices, &mut rows)?;
+        Ok(rows)
+    }
+
+    fn collect_rows(
+        &mut self,
+        page_number: u32,
+        column_indices: &[usize],
+        rows: &mut Vec<Vec<Value>>,
+    ) -> Result<()> {
+        let page = self.read_page(page_number)?;
+        let header_offset = self.btree_header_offset(page_number);
+        let page_type = page
+            .get(header_offset)
+            .copied()
+            .with_context(|| format!("page {} missing header byte", page_number))?;
+
+        let header_len = match page_type {
+            TABLE_LEAF_PAGE_FLAG => BTREE_HEADER_LEN,
+            TABLE_INTERIOR_PAGE_FLAG => BTREE_HEADER_LEN + 4,
+            _ => bail!(
+                "Unsupported table page type 0x{:02X} at page {}",
+                page_type,
+                page_number
+            ),
+        };
 
         let cell_count_offsets = (
             header_offset + BTREE_HEADER_CELL_COUNT_OFF.0,
@@ -235,43 +251,67 @@ impl Database {
         let cell_count = usize::from(read_u16_be(
             &page,
             cell_count_offsets,
-            "table leaf cell count",
+            "table cell count",
         )?);
-        let pointer_array_start = self.cell_pointer_array_offset(root_page);
 
-        // capture each row as a Vec<Value> matching the requested column order
-        let mut rows = Vec::new();
-        for i in 0..cell_count {
-            let pointer_index = pointer_array_start + i * CELL_POINTER_ENTRY_LEN;
-            let cell_offset_bytes = page
-                .get(pointer_index..pointer_index + CELL_POINTER_ENTRY_LEN)
-                .with_context(|| format!("cell pointer {} out of range", i))?;
-            let cell_offset = usize::from(u16::from_be_bytes(
-                cell_offset_bytes
-                    .try_into()
-                    .context("Cell pointer length mismatch")?,
-            ));
+        let pointer_array_start = header_offset + header_len;
 
-            let payload_size_info = parse_varint(&page, cell_offset)?;
-            let payload_size =
-                usize::try_from(payload_size_info.value).context("Payload size exceeds usize")?;
+        match page_type {
+            TABLE_LEAF_PAGE_FLAG => {
+                for i in 0..cell_count {
+                    let pointer_index = pointer_array_start + i * CELL_POINTER_ENTRY_LEN;
+                    let cell_offset_bytes = page
+                        .get(pointer_index..pointer_index + CELL_POINTER_ENTRY_LEN)
+                        .with_context(|| format!("cell pointer {} out of range", i))?;
+                    let cell_offset = usize::from(u16::from_be_bytes(
+                        cell_offset_bytes
+                            .try_into()
+                            .context("Cell pointer length mismatch")?,
+                    ));
 
-            let rowid_info = parse_varint(&page, payload_size_info.next)?;
-            let payload_start = rowid_info.next;
-            let payload_end = payload_start
-                .checked_add(payload_size)
-                .context("Cell payload range overflow")?;
-            let payload = page
-                .get(payload_start..payload_end)
-                .with_context(|| format!("Cell payload {} exceeds page bounds", i))?;
+                    let payload_size_info = parse_varint(&page, cell_offset)?;
+                    let payload_size = usize::try_from(payload_size_info.value)
+                        .context("Payload size exceeds usize")?;
 
-            // decode only the columns the query asked for, preserving request order
-            let values = read_columns_from_payload(payload, column_indices)
-                .with_context(|| format!("read columns {:?} in cell {}", column_indices, i))?;
-            rows.push(values);
+                    let rowid_info = parse_varint(&page, payload_size_info.next)?;
+                    let payload_start = rowid_info.next;
+                    let payload_end = payload_start
+                        .checked_add(payload_size)
+                        .context("Cell payload range overflow")?;
+                    let payload = page
+                        .get(payload_start..payload_end)
+                        .with_context(|| format!("Cell payload {} exceeds page bounds", i))?;
+
+                    // decode only the columns the query asked for, preserving request order
+                    let values = read_columns_from_payload(payload, column_indices)
+                        .with_context(|| format!("read columns {:?} in cell {}", column_indices, i))?;
+                    rows.push(values);
+                }
+            }
+            TABLE_INTERIOR_PAGE_FLAG => {
+                for i in 0..cell_count {
+                    let pointer_index = pointer_array_start + i * CELL_POINTER_ENTRY_LEN;
+                    let cell_offset_bytes = page
+                        .get(pointer_index..pointer_index + CELL_POINTER_ENTRY_LEN)
+                        .with_context(|| format!("cell pointer {} out of range", i))?;
+                    let cell_offset = usize::from(u16::from_be_bytes(
+                        cell_offset_bytes
+                            .try_into()
+                            .context("Cell pointer length mismatch")?,
+                    ));
+
+                    let child_page = read_u32_be(&page, cell_offset, "table interior child page")?;
+                    self.collect_rows(child_page, column_indices, rows)?;
+                }
+
+                let right_child_offset = header_offset + BTREE_HEADER_LEN;
+                let right_child = read_u32_be(&page, right_child_offset, "table interior right child")?;
+                self.collect_rows(right_child, column_indices, rows)?;
+            }
+            _ => unreachable!(),
         }
 
-        Ok(rows)
+        Ok(())
     }
 
     // count the number of cells on a table leaf page as a proxy for row count
@@ -488,6 +528,17 @@ fn read_db_header(file: &mut File) -> Result<[u8; HEADER_LEN]> {
     file.read_exact(&mut header)
         .context("read database header")?;
     Ok(header)
+}
+
+// read a big-endian u32 from the page at the provided offset
+fn read_u32_be(data: &[u8], offset: usize, label: &str) -> Result<u32> {
+    let bytes = data
+        .get(offset..offset + 4)
+        .with_context(|| format!("{}: missing 4-byte field", label))?;
+    let array: [u8; 4] = bytes
+        .try_into()
+        .expect("slice length already checked to be 4 bytes");
+    Ok(u32::from_be_bytes(array))
 }
 
 // SQLite varints are at most 9 bytes long; capture both value and cursor advance

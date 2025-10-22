@@ -1,6 +1,5 @@
-// pull in anyhow for ergonomic error handling and Result shorthand
 use anyhow::{bail, ensure, Context, Result};
-// standard library imports for conversions, environment args, filesystem, and IO helpers
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::convert::TryFrom;
 use std::env;
@@ -8,7 +7,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-// core layout constants lifted from the SQLite file format documentation
+// these are the constants from SQLite file format documentation
 const HEADER_LEN: usize = 100;
 const PAGE_SIZE_OFF: (usize, usize) = (16, 17);
 const BTREE_HEADER_LEN: usize = 8;
@@ -17,7 +16,6 @@ const CELL_POINTER_ENTRY_LEN: usize = 2;
 const SCHEMA_BTREE_HEADER_OFF: usize = HEADER_LEN;
 const SCHEMA_CELL_POINTER_ARRAY_OFF: usize = SCHEMA_BTREE_HEADER_OFF + BTREE_HEADER_LEN;
 const VARINT_MAX_BYTES: usize = 9;
-// leaf table pages carry the 0x0D flag according to the spec
 const TABLE_LEAF_PAGE_FLAG: u8 = 0x0D;
 const TABLE_INTERIOR_PAGE_FLAG: u8 = 0x05;
 
@@ -35,6 +33,67 @@ struct Database {
     page_size: usize,
     schema_page: Vec<u8>,
     path: PathBuf,
+}
+
+// capture the select list, target table, and optional where clause
+#[derive(Debug)]
+struct SelectQuery {
+    columns: Vec<String>,
+    table: String,
+    filter: Option<Filter>,
+}
+
+// represent a simple equality filter column = literal
+#[derive(Debug, Clone)]
+struct Filter {
+    column: String,
+    value: Literal,
+}
+
+// describe a column pulled from the CREATE TABLE statement
+#[derive(Debug, Clone)]
+struct ColumnInfo {
+    name: String,
+    is_rowid_alias: bool,
+}
+
+// track column indices we need to decode for a row
+#[derive(Debug, Clone, Copy)]
+struct RequestedColumn {
+    index: usize,
+    is_rowid_alias: bool,
+}
+
+// metadata describing an index defined in sqlite_schema
+#[derive(Debug, Clone)]
+struct IndexEntry {
+    name: String,
+    table_name: String,
+    root_page: u32,
+    columns: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Varint {
+    value: u64,
+    next: usize,
+}
+
+// decoded cell value
+#[derive(Debug, Clone)]
+enum Value {
+    Null,
+    Integer(i64),
+    Float(f64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+// this is the right hand side of the "WHERE column = value" clause
+#[derive(Debug, Clone)]
+enum Literal {
+    Text(String),
+    Integer(i64),
 }
 
 impl Database {
@@ -58,7 +117,6 @@ impl Database {
         })
     }
 
-    // simple getter for the cached page size
     fn page_size(&self) -> usize {
         self.page_size
     }
@@ -68,7 +126,7 @@ impl Database {
         &self.schema_page[SCHEMA_BTREE_HEADER_OFF..SCHEMA_BTREE_HEADER_OFF + BTREE_HEADER_LEN]
     }
 
-    // page 1 has an extra 100-byte file header, so table header starts later; others begin at 0
+    // page 1 has an extra 100-byte file header, others begin at 0
     fn btree_header_offset(&self, page_number: u32) -> usize {
         if page_number == 1 {
             SCHEMA_BTREE_HEADER_OFF
@@ -94,7 +152,7 @@ impl Database {
             "schema leaf cell count",
         )?);
 
-        // accumulate all rows that describe user tables
+        // accumulate all rows that describe tables (including internal sqlite_ tables)
         let mut entries = Vec::new();
         for i in 0..cell_count {
             // each cell pointer is a 2-byte big-endian offset into the page body
@@ -190,6 +248,467 @@ impl Database {
         Ok(entries)
     }
 
+    fn schema_indexes(&self) -> Result<Vec<IndexEntry>> {
+        ensure!(
+            self.schema_page.get(SCHEMA_BTREE_HEADER_OFF).copied() == Some(TABLE_LEAF_PAGE_FLAG),
+            "Schema root page is not a table leaf"
+        );
+
+        let cell_count_offsets = (
+            SCHEMA_BTREE_HEADER_OFF + BTREE_HEADER_CELL_COUNT_OFF.0,
+            SCHEMA_BTREE_HEADER_OFF + BTREE_HEADER_CELL_COUNT_OFF.1,
+        );
+        let cell_count = usize::from(read_u16_be(
+            &self.schema_page,
+            cell_count_offsets,
+            "schema leaf cell count",
+        )?);
+
+        let mut entries = Vec::new();
+        for i in 0..cell_count {
+            let pointer_index = SCHEMA_CELL_POINTER_ARRAY_OFF + i * CELL_POINTER_ENTRY_LEN;
+            let cell_offset_bytes = self
+                .schema_page
+                .get(pointer_index..pointer_index + CELL_POINTER_ENTRY_LEN)
+                .with_context(|| format!("cell pointer {} out of range", i))?;
+            let cell_offset = usize::from(u16::from_be_bytes(
+                cell_offset_bytes
+                    .try_into()
+                    .context("Cell pointer length mismatch")?,
+            ));
+
+            let payload_size_info = parse_varint(&self.schema_page, cell_offset)?;
+            let payload_size =
+                usize::try_from(payload_size_info.value).context("Payload size exceeds usize")?;
+
+            let rowid_info = parse_varint(&self.schema_page, payload_size_info.next)?;
+            let payload_start = rowid_info.next;
+            let payload_end = payload_start
+                .checked_add(payload_size)
+                .context("Cell payload range overflow")?;
+            let payload = self
+                .schema_page
+                .get(payload_start..payload_end)
+                .with_context(|| format!("Cell payload {} exceeds page bounds", i))?;
+
+            let header_size_info = parse_varint(payload, 0)?;
+            let header_size = usize::try_from(header_size_info.value)
+                .context("Record header size exceeds usize")?;
+            ensure!(
+                header_size <= payload.len(),
+                "Record header larger than payload"
+            );
+
+            let mut header_cursor = header_size_info.next;
+            let mut value_offset = header_size;
+            let mut record_type: Option<String> = None;
+            let mut index_name: Option<String> = None;
+            let mut table_name: Option<String> = None;
+            let mut root_page: Option<u32> = None;
+            let mut sql: Option<String> = None;
+            let mut column_index = 0usize;
+
+            while header_cursor < header_size {
+                let serial_info = parse_varint(payload, header_cursor)?;
+                header_cursor = serial_info.next;
+
+                let length = serial_type_length(serial_info.value)?;
+                let value_end = value_offset
+                    .checked_add(length)
+                    .context("Column value range overflow")?;
+                let value_bytes = payload
+                    .get(value_offset..value_end)
+                    .with_context(|| format!("column {} exceeds payload bounds", column_index))?;
+
+                match column_index {
+                    0 if is_text_serial(serial_info.value) => {
+                        record_type = Some(read_text(value_bytes)?);
+                    }
+                    1 if is_text_serial(serial_info.value) => {
+                        index_name = Some(read_text(value_bytes)?);
+                    }
+                    2 if is_text_serial(serial_info.value) => {
+                        table_name = Some(read_text(value_bytes)?);
+                    }
+                    3 => {
+                        root_page = Some(read_root_page(serial_info.value, length, value_bytes)?);
+                    }
+                    4 if is_text_serial(serial_info.value) => {
+                        sql = Some(read_text(value_bytes)?);
+                    }
+                    _ => {}
+                }
+
+                value_offset = value_end;
+                column_index += 1;
+            }
+
+            if matches!(record_type.as_deref(), Some("index")) {
+                if let (Some(name), Some(table), Some(root), Some(sql_text)) = (
+                    index_name.clone(),
+                    table_name.clone(),
+                    root_page,
+                    sql.clone(),
+                ) {
+                    let columns = parse_index_columns(&sql_text)?;
+                    entries.push(IndexEntry {
+                        name,
+                        table_name: table,
+                        root_page: root,
+                        columns,
+                    });
+                }
+            }
+        }
+
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(entries)
+    }
+
+    fn find_index_for_column(&self, table: &str, column: &str) -> Result<Option<IndexEntry>> {
+        let indexes = self.schema_indexes()?;
+        for index in indexes {
+            if index.table_name.eq_ignore_ascii_case(table)
+                && index.columns.len() == 1
+                && index.columns[0].eq_ignore_ascii_case(column)
+            {
+                return Ok(Some(index));
+            }
+        }
+        Ok(None)
+    }
+
+    fn scan_index_eq(
+        &mut self,
+        root_page: u32,
+        literal: &Literal,
+        column_count: usize,
+    ) -> Result<Vec<i64>> {
+        ensure!(root_page >= 1, "Invalid root page: {}", root_page);
+        let mut matches = Vec::new();
+        self.scan_index_page(root_page, literal, column_count, &mut matches)?;
+        Ok(matches)
+    }
+
+    fn scan_index_page(
+        &mut self,
+        page_number: u32,
+        literal: &Literal,
+        column_count: usize,
+        matches: &mut Vec<i64>,
+    ) -> Result<()> {
+        let page = self.read_page(page_number)?;
+        let header_offset = self.btree_header_offset(page_number);
+        let page_type = page
+            .get(header_offset)
+            .copied()
+            .with_context(|| format!("index page {} missing header byte", page_number))?;
+
+        let header_len = match page_type {
+            0x0A => BTREE_HEADER_LEN,
+            0x02 => BTREE_HEADER_LEN + 4,
+            _ => bail!(
+                "Unsupported index page type 0x{:02X} at page {}",
+                page_type,
+                page_number
+            ),
+        };
+
+        let cell_count_offsets = (
+            header_offset + BTREE_HEADER_CELL_COUNT_OFF.0,
+            header_offset + BTREE_HEADER_CELL_COUNT_OFF.1,
+        );
+        let cell_count = usize::from(read_u16_be(&page, cell_count_offsets, "index cell count")?);
+
+        let pointer_array_start = header_offset + header_len;
+
+        match page_type {
+            0x0A => {
+                for i in 0..cell_count {
+                    let pointer_index = pointer_array_start + i * CELL_POINTER_ENTRY_LEN;
+                    let cell_offset_bytes = page
+                        .get(pointer_index..pointer_index + CELL_POINTER_ENTRY_LEN)
+                        .with_context(|| format!("index cell pointer {} out of range", i))?;
+                    let cell_offset = usize::from(u16::from_be_bytes(
+                        cell_offset_bytes
+                            .try_into()
+                            .context("Index cell pointer length mismatch")?,
+                    ));
+
+                    let payload_size_info = parse_varint(&page, cell_offset)?;
+                    let payload_size = usize::try_from(payload_size_info.value)
+                        .context("Index payload size exceeds usize")?;
+                    let payload_start = payload_size_info.next;
+
+                    let local_payload = self.index_local_payload_len(payload_size);
+                    let payload_bytes =
+                        self.read_index_payload(&page, payload_start, payload_size, local_payload)?;
+
+                    let key_values = decode_index_key(&payload_bytes, column_count + 1)?;
+                    if key_values.len() < column_count + 1 {
+                        continue;
+                    }
+
+                    match compare_value_literal(&key_values[0], literal) {
+                        Ordering::Less => continue,
+                        Ordering::Greater => break,
+                        Ordering::Equal => {
+                            if let Some(Value::Integer(rowid)) = key_values.last() {
+                                matches.push(*rowid);
+                            }
+                        }
+                    }
+                }
+            }
+            0x02 => {
+                let mut prev_key: Option<Value> = None;
+                for i in 0..cell_count {
+                    let pointer_index = pointer_array_start + i * CELL_POINTER_ENTRY_LEN;
+                    let cell_offset_bytes = page
+                        .get(pointer_index..pointer_index + CELL_POINTER_ENTRY_LEN)
+                        .with_context(|| format!("index cell pointer {} out of range", i))?;
+                    let cell_offset = usize::from(u16::from_be_bytes(
+                        cell_offset_bytes
+                            .try_into()
+                            .context("Index cell pointer length mismatch")?,
+                    ));
+
+                    let child_page = read_u32_be(&page, cell_offset, "index interior child page")?;
+                    let payload_size_info = parse_varint(&page, cell_offset + 4)?;
+                    let payload_size = usize::try_from(payload_size_info.value)
+                        .context("Index payload size exceeds usize")?;
+                    let payload_start = payload_size_info.next;
+                    let local_payload = self.index_local_payload_len(payload_size);
+                    let payload_bytes =
+                        self.read_index_payload(&page, payload_start, payload_size, local_payload)?;
+
+                    let key_values = decode_index_key(&payload_bytes, column_count)?;
+                    if key_values.is_empty() {
+                        continue;
+                    }
+
+                    let visit_child = match prev_key.as_ref() {
+                        Some(prev) => {
+                            compare_value_literal(prev, literal) != Ordering::Greater
+                                && compare_value_literal(&key_values[0], literal) != Ordering::Less
+                        }
+                        None => compare_value_literal(&key_values[0], literal) != Ordering::Less,
+                    };
+
+                    if visit_child {
+                        self.scan_index_page(child_page, literal, column_count, matches)?;
+                    }
+
+                    prev_key = Some(key_values[0].clone());
+                }
+
+                let visit_right = match prev_key.as_ref() {
+                    Some(prev) => compare_value_literal(prev, literal) != Ordering::Greater,
+                    None => true,
+                };
+
+                if visit_right {
+                    let right_child_offset = header_offset + BTREE_HEADER_LEN;
+                    let right_child =
+                        read_u32_be(&page, right_child_offset, "index interior right child")?;
+                    self.scan_index_page(right_child, literal, column_count, matches)?;
+                }
+            }
+            _ => unreachable!(),
+        }
+
+        Ok(())
+    }
+
+    fn index_local_payload_len(&self, payload_size: usize) -> usize {
+        let usable_size = self.page_size;
+        let max_local = usable_size.saturating_sub(12);
+        if payload_size <= max_local {
+            payload_size
+        } else {
+            let min_local = ((usable_size.saturating_sub(12)) * 32 / 255).saturating_sub(23);
+            let overflow = payload_size.saturating_sub(min_local);
+            let divisor = usable_size.saturating_sub(4).max(1);
+            min_local + (overflow % divisor)
+        }
+    }
+
+    fn read_index_payload(
+        &mut self,
+        page: &[u8],
+        payload_start: usize,
+        payload_size: usize,
+        local_payload: usize,
+    ) -> Result<Vec<u8>> {
+        let mut bytes = Vec::with_capacity(payload_size);
+        bytes.extend_from_slice(
+            page.get(payload_start..payload_start + local_payload)
+                .with_context(|| "Index payload exceeds page bounds")?,
+        );
+
+        if payload_size > local_payload {
+            let overflow_pointer_offset = payload_start + local_payload;
+            let overflow_page =
+                read_u32_be(page, overflow_pointer_offset, "index overflow pointer")?;
+            let mut remaining = payload_size - local_payload;
+            let mut next_page = overflow_page;
+
+            while next_page != 0 && remaining > 0 {
+                let overflow = self.read_page(next_page)?;
+                if overflow.len() < 4 {
+                    bail!("Index overflow page too small: {}", next_page);
+                }
+                let chunk = remaining.min(self.page_size.saturating_sub(4));
+                bytes.extend_from_slice(&overflow[4..4 + chunk]);
+                remaining -= chunk;
+                next_page = read_u32_be(&overflow, 0, "index overflow chain")?;
+            }
+
+            if remaining != 0 {
+                bail!("Index overflow chain ended prematurely");
+            }
+        }
+
+        Ok(bytes)
+    }
+
+    fn fetch_table_row(
+        &mut self,
+        root_page: u32,
+        target_rowid: i64,
+        requested: &[RequestedColumn],
+    ) -> Result<Option<Vec<Value>>> {
+        ensure!(root_page >= 1, "Invalid root page: {}", root_page);
+        self.fetch_table_row_recursive(root_page, target_rowid, requested)
+    }
+
+    fn fetch_table_row_recursive(
+        &mut self,
+        page_number: u32,
+        target_rowid: i64,
+        requested: &[RequestedColumn],
+    ) -> Result<Option<Vec<Value>>> {
+        let page = self.read_page(page_number)?;
+        let header_offset = self.btree_header_offset(page_number);
+        let page_type = page
+            .get(header_offset)
+            .copied()
+            .with_context(|| format!("table page {} missing header byte", page_number))?;
+
+        let header_len = match page_type {
+            TABLE_LEAF_PAGE_FLAG => BTREE_HEADER_LEN,
+            TABLE_INTERIOR_PAGE_FLAG => BTREE_HEADER_LEN + 4,
+            _ => bail!(
+                "Unsupported table page type 0x{:02X} at page {}",
+                page_type,
+                page_number
+            ),
+        };
+
+        if page_type == TABLE_LEAF_PAGE_FLAG {
+            let cell_count_offsets = (
+                header_offset + BTREE_HEADER_CELL_COUNT_OFF.0,
+                header_offset + BTREE_HEADER_CELL_COUNT_OFF.1,
+            );
+            let cell_count = usize::from(read_u16_be(
+                &page,
+                cell_count_offsets,
+                "table leaf cell count",
+            )?);
+            let pointer_array_start = header_offset + header_len;
+
+            for i in 0..cell_count {
+                let pointer_index = pointer_array_start + i * CELL_POINTER_ENTRY_LEN;
+                let cell_offset_bytes = page
+                    .get(pointer_index..pointer_index + CELL_POINTER_ENTRY_LEN)
+                    .with_context(|| format!("cell pointer {} out of range", i))?;
+                let cell_offset = usize::from(u16::from_be_bytes(
+                    cell_offset_bytes
+                        .try_into()
+                        .context("Cell pointer length mismatch")?,
+                ));
+
+                let payload_size_info = parse_varint(&page, cell_offset)?;
+                let payload_size = usize::try_from(payload_size_info.value)
+                    .context("Payload size exceeds usize")?;
+
+                let rowid_info = parse_varint(&page, payload_size_info.next)?;
+                let rowid = i64::try_from(rowid_info.value).context("rowid exceeds i64 range")?;
+
+                let payload_start = rowid_info.next;
+                let payload_end = payload_start
+                    .checked_add(payload_size)
+                    .context("Cell payload range overflow")?;
+                let payload = page
+                    .get(payload_start..payload_end)
+                    .with_context(|| format!("Cell payload {} exceeds page bounds", i))?;
+
+                if rowid == target_rowid {
+                    let row_values = decode_table_row(payload, rowid, requested)?;
+                    return Ok(Some(row_values));
+                }
+            }
+
+            Ok(None)
+        } else {
+            let cell_count_offsets = (
+                header_offset + BTREE_HEADER_CELL_COUNT_OFF.0,
+                header_offset + BTREE_HEADER_CELL_COUNT_OFF.1,
+            );
+            let cell_count = usize::from(read_u16_be(
+                &page,
+                cell_count_offsets,
+                "table interior cell count",
+            )?);
+            let pointer_array_start = header_offset + header_len;
+
+            let mut prev_key: Option<i64> = None;
+            for i in 0..cell_count {
+                let pointer_index = pointer_array_start + i * CELL_POINTER_ENTRY_LEN;
+                let cell_offset_bytes = page
+                    .get(pointer_index..pointer_index + CELL_POINTER_ENTRY_LEN)
+                    .with_context(|| format!("cell pointer {} out of range", i))?;
+                let cell_offset = usize::from(u16::from_be_bytes(
+                    cell_offset_bytes
+                        .try_into()
+                        .context("Cell pointer length mismatch")?,
+                ));
+
+                let child_page = read_u32_be(&page, cell_offset, "table interior child page")?;
+                let rowid_info = parse_varint(&page, cell_offset + 4)?;
+                let key_rowid = i64::try_from(rowid_info.value)
+                    .context("table interior key exceeds i64 range")?;
+
+                let visit_child = match prev_key {
+                    Some(prev) => target_rowid > prev && target_rowid <= key_rowid,
+                    None => target_rowid <= key_rowid,
+                };
+
+                if visit_child {
+                    if let Some(row) =
+                        self.fetch_table_row_recursive(child_page, target_rowid, requested)?
+                    {
+                        return Ok(Some(row));
+                    }
+                }
+
+                prev_key = Some(key_rowid);
+            }
+
+            let right_child_offset = header_offset + BTREE_HEADER_LEN;
+            let right_child = read_u32_be(&page, right_child_offset, "table interior right child")?;
+            if let Some(last_key) = prev_key {
+                if target_rowid > last_key {
+                    return self.fetch_table_row_recursive(right_child, target_rowid, requested);
+                }
+            } else {
+                return self.fetch_table_row_recursive(right_child, target_rowid, requested);
+            }
+
+            Ok(None)
+        }
+    }
+
     // seek to an arbitrary page and return its raw bytes, reusing cached page 1 when possible
     fn read_page(&mut self, page_number: u32) -> Result<Vec<u8>> {
         ensure!(page_number >= 1, "Invalid page number: {}", page_number);
@@ -282,41 +801,9 @@ impl Database {
                         .get(payload_start..payload_end)
                         .with_context(|| format!("Cell payload {} exceeds page bounds", i))?;
 
-                    // decode only the columns the query asked for, preserving request order
-                    let mut row_values = vec![Value::Null; requested.len()];
-
-                    let mut payload_indices = Vec::new();
-                    let mut payload_positions = Vec::new();
-                    for (pos, req) in requested.iter().enumerate() {
-                        if !req.is_rowid_alias {
-                            payload_indices.push(req.index);
-                            payload_positions.push(pos);
-                        }
-                    }
-
-                    if !payload_indices.is_empty() {
-                        let payload_values = read_columns_from_payload(payload, &payload_indices)
-                            .with_context(|| {
-                            format!("read columns {:?} in cell {}", payload_indices, i)
-                        })?;
-                        for (value, pos) in payload_values
-                            .into_iter()
-                            .zip(payload_positions.into_iter())
-                        {
-                            row_values[pos] = value;
-                        }
-                    }
-
-                    if requested.iter().any(|req| req.is_rowid_alias) {
-                        let rowid_i64 =
-                            i64::try_from(rowid_info.value).context("rowid exceeds i64 range")?;
-                        for (pos, req) in requested.iter().enumerate() {
-                            if req.is_rowid_alias {
-                                row_values[pos] = Value::Integer(rowid_i64);
-                            }
-                        }
-                    }
-
+                    let rowid_i64 =
+                        i64::try_from(rowid_info.value).context("rowid exceeds i64 range")?;
+                    let row_values = decode_table_row(payload, rowid_i64, requested)?;
                     rows.push(row_values);
                 }
             }
@@ -371,7 +858,6 @@ impl Database {
 }
 
 fn main() -> Result<()> {
-    // collect all CLI args up front so we can reuse them later
     let args = env::args_os().collect::<Vec<_>>();
 
     // first positional argument is the database path
@@ -418,7 +904,7 @@ fn main() -> Result<()> {
                     .with_context(|| format!("table '{}' not found", table_name))?;
                 let count = db.count_table_rows(entry.root_page)?;
                 println!("{}", count);
-            // interpret basic SELECT column queries for this stage
+            // interpret basic SELECT column queries
             } else if let Some(query) = parse_select_query(command) {
                 let SelectQuery {
                     columns: select_columns,
@@ -464,7 +950,8 @@ fn main() -> Result<()> {
                     select_positions.push(pos);
                 }
 
-                let filter_info: Option<(usize, Literal)> = if let Some(filter_clause) = filter {
+                let mut filter_info: Option<(usize, Literal)> = None;
+                if let Some(ref filter_clause) = filter {
                     let (index, info) = columns
                         .iter()
                         .enumerate()
@@ -483,13 +970,37 @@ fn main() -> Result<()> {
                         });
                         pos
                     });
-                    Some((pos, filter_clause.value))
-                } else {
-                    None
-                };
+                    filter_info = Some((pos, filter_clause.value.clone()));
+                }
 
-                // read every row from the root page using the resolved column positions
-                let rows = db.select_rows(entry.root_page, &requested_columns)?;
+                let mut rows: Vec<Vec<Value>> = Vec::new();
+                let mut used_index = false;
+
+                if let Some(ref filter_clause) = filter {
+                    if let Some(index_entry) =
+                        db.find_index_for_column(&table_name, &filter_clause.column)?
+                    {
+                        if index_entry.columns.len() == 1 {
+                            let rowids = db.scan_index_eq(
+                                index_entry.root_page,
+                                &filter_clause.value,
+                                index_entry.columns.len(),
+                            )?;
+                            for rowid in rowids {
+                                if let Some(row) =
+                                    db.fetch_table_row(entry.root_page, rowid, &requested_columns)?
+                                {
+                                    rows.push(row);
+                                }
+                            }
+                            used_index = true;
+                        }
+                    }
+                }
+
+                if !used_index {
+                    rows = db.select_rows(entry.root_page, &requested_columns)?;
+                }
 
                 for row in rows.into_iter() {
                     if let Some((filter_pos, literal)) = filter_info.as_ref() {
@@ -581,13 +1092,6 @@ fn read_u32_be(data: &[u8], offset: usize, label: &str) -> Result<u32> {
     Ok(u32::from_be_bytes(array))
 }
 
-// SQLite varints are at most 9 bytes long; capture both value and cursor advance
-#[derive(Debug, Clone, Copy)]
-struct Varint {
-    value: u64,
-    next: usize,
-}
-
 // read a varint from the given offset, enforcing the 9-byte limit
 fn parse_varint(data: &[u8], start: usize) -> Result<Varint> {
     let mut value = 0u64;
@@ -617,23 +1121,6 @@ fn parse_varint(data: &[u8], start: usize) -> Result<Varint> {
     }
 
     bail!("Varint is too long");
-}
-
-// friendly enum for decoded SQLite values so higher-level code can format them easily
-#[derive(Debug, Clone)]
-enum Value {
-    Null,
-    Integer(i64),
-    Float(f64),
-    Text(String),
-    Blob(Vec<u8>),
-}
-
-// literal values that appear inside very small where clauses
-#[derive(Debug, Clone)]
-enum Literal {
-    Text(String),
-    Integer(i64),
 }
 
 // parse the record header once and pull multiple column values by index
@@ -695,6 +1182,53 @@ fn read_columns_from_payload(payload: &[u8], column_indices: &[usize]) -> Result
     }
 
     Ok(values)
+}
+
+// decode a table row payload and populate the requested columns, including rowid aliases
+fn decode_table_row(
+    payload: &[u8],
+    rowid: i64,
+    requested: &[RequestedColumn],
+) -> Result<Vec<Value>> {
+    let mut row_values = vec![Value::Null; requested.len()];
+
+    let mut payload_indices = Vec::new();
+    let mut payload_positions = Vec::new();
+    for (pos, req) in requested.iter().enumerate() {
+        if !req.is_rowid_alias {
+            payload_indices.push(req.index);
+            payload_positions.push(pos);
+        }
+    }
+
+    if !payload_indices.is_empty() {
+        let payload_values = read_columns_from_payload(payload, &payload_indices)?;
+        for (value, pos) in payload_values
+            .into_iter()
+            .zip(payload_positions.into_iter())
+        {
+            row_values[pos] = value;
+        }
+    }
+
+    if requested.iter().any(|req| req.is_rowid_alias) {
+        for (pos, req) in requested.iter().enumerate() {
+            if req.is_rowid_alias {
+                row_values[pos] = Value::Integer(rowid);
+            }
+        }
+    }
+
+    Ok(row_values)
+}
+
+// decode the complete key stored in an index payload
+fn decode_index_key(payload: &[u8], column_count: usize) -> Result<Vec<Value>> {
+    if column_count == 0 {
+        return Ok(Vec::new());
+    }
+    let indices: Vec<usize> = (0..column_count).collect();
+    read_columns_from_payload(payload, &indices)
 }
 
 // translate a serial type plus raw bytes into a typed Value
@@ -787,35 +1321,6 @@ fn parse_count_query(query: &str) -> Option<String> {
         return None;
     }
     Some(table)
-}
-
-// capture the select list, target table, and optional where clause
-#[derive(Debug)]
-struct SelectQuery {
-    columns: Vec<String>,
-    table: String,
-    filter: Option<Filter>,
-}
-
-// represent a simple equality filter column = literal
-#[derive(Debug, Clone)]
-struct Filter {
-    column: String,
-    value: Literal,
-}
-
-// describe a column pulled from the CREATE TABLE statement
-#[derive(Debug, Clone)]
-struct ColumnInfo {
-    name: String,
-    is_rowid_alias: bool,
-}
-
-// track column indices we need to decode for a row
-#[derive(Debug, Clone, Copy)]
-struct RequestedColumn {
-    index: usize,
-    is_rowid_alias: bool,
 }
 
 // recognize select <column> from <table> while ignoring count(*) which is handled elsewhere
@@ -981,6 +1486,23 @@ fn parse_column_def(def: &str) -> Result<Option<ColumnInfo>> {
     }))
 }
 
+// parse the column list from a CREATE INDEX statement
+fn parse_index_columns(sql: &str) -> Result<Vec<String>> {
+    let open_paren = sql
+        .find('(')
+        .context("CREATE INDEX statement missing opening parenthesis")?;
+    let close_paren = sql
+        .rfind(')')
+        .context("CREATE INDEX statement missing closing parenthesis")?;
+    let inner = &sql[open_paren + 1..close_paren];
+    let columns = inner
+        .split(',')
+        .map(normalize_identifier)
+        .filter(|name| !name.is_empty())
+        .collect::<Vec<_>>();
+    Ok(columns)
+}
+
 // SQLite allows table constraints after the column list; skip those tokens
 fn is_table_constraint(token: &str) -> bool {
     let upper = token.to_ascii_uppercase();
@@ -1055,16 +1577,28 @@ fn parse_literal(token: &str) -> Option<Literal> {
     }
 }
 
+fn compare_value_literal(value: &Value, literal: &Literal) -> Ordering {
+    match (value, literal) {
+        (Value::Text(actual), Literal::Text(expected)) => actual.cmp(expected),
+        (Value::Integer(actual), Literal::Integer(expected)) => actual.cmp(expected),
+        (Value::Float(actual), Literal::Integer(expected)) => actual
+            .partial_cmp(&(*expected as f64))
+            .unwrap_or(Ordering::Less),
+        (Value::Integer(actual), Literal::Text(expected)) => actual.to_string().cmp(expected),
+        (Value::Float(_), Literal::Text(expected)) => value_to_string(value).cmp(expected),
+        (Value::Text(actual), Literal::Integer(expected)) => match actual.parse::<i64>() {
+            Ok(parsed) => parsed.cmp(expected),
+            Err(_) => actual.cmp(&expected.to_string()),
+        },
+        (Value::Blob(bytes), Literal::Text(expected)) => {
+            let blob_string: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
+            blob_string.cmp(expected)
+        }
+        _ => Ordering::Less,
+    }
+}
+
 // check whether a decoded value satisfies the literal equality predicate
 fn value_matches_literal(value: &Value, literal: &Literal) -> bool {
-    match (value, literal) {
-        (Value::Text(actual), Literal::Text(expected)) => actual == expected,
-        (Value::Integer(actual), Literal::Integer(expected)) => actual == expected,
-        (Value::Float(actual), Literal::Integer(expected)) => {
-            actual.fract() == 0.0 && (*expected as f64) == *actual
-        }
-        (Value::Integer(actual), Literal::Text(expected)) => actual.to_string() == *expected,
-        (Value::Float(_), Literal::Text(expected)) => value_to_string(value) == *expected,
-        _ => false,
-    }
+    compare_value_literal(value, literal) == Ordering::Equal
 }

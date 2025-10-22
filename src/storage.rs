@@ -12,6 +12,15 @@ use crate::schema::{
     parse_index_columns, read_root_page, IndexEntry, RequestedColumn, SchemaEntry,
 };
 
+#[derive(Debug)]
+struct SchemaRecord {
+    record_type: Option<String>,
+    name: Option<String>,
+    tbl_name: Option<String>,
+    root_page: Option<u32>,
+    sql: Option<String>,
+}
+
 // these are the constants from SQLite file format documentation
 pub const HEADER_LEN: usize = 100;
 const PAGE_SIZE_OFF: (usize, usize) = (16, 17);
@@ -72,108 +81,17 @@ impl Database {
 
     // walk the schema page and collect table metadata for downstream queries
     pub fn schema_entries(&self) -> Result<Vec<SchemaEntry>> {
-        ensure!(
-            self.schema_page.get(SCHEMA_BTREE_HEADER_OFF).copied() == Some(TABLE_LEAF_PAGE_FLAG),
-            "Schema root page is not a table leaf"
-        );
-
-        let cell_count_offsets = (
-            SCHEMA_BTREE_HEADER_OFF + BTREE_HEADER_CELL_COUNT_OFF.0,
-            SCHEMA_BTREE_HEADER_OFF + BTREE_HEADER_CELL_COUNT_OFF.1,
-        );
-        let cell_count = usize::from(read_u16_be(
-            &self.schema_page,
-            cell_count_offsets,
-            "schema leaf cell count",
-        )?);
-
+        let offsets = self.schema_leaf_cell_offsets()?;
         // accumulate all rows that describe tables (including internal sqlite_ tables)
         let mut entries = Vec::new();
-        for i in 0..cell_count {
-            // each cell pointer is a 2-byte big-endian offset into the page body
-            let pointer_index = SCHEMA_CELL_POINTER_ARRAY_OFF + i * CELL_POINTER_ENTRY_LEN;
-            let cell_offset_bytes = self
-                .schema_page
-                .get(pointer_index..pointer_index + CELL_POINTER_ENTRY_LEN)
-                .with_context(|| format!("cell pointer {} out of range", i))?;
-            let cell_offset = usize::from(u16::from_be_bytes(
-                cell_offset_bytes
-                    .try_into()
-                    .context("Cell pointer length mismatch")?,
-            ));
-
-            // read payload size and skip rowid to reach the record body
-            let payload_size_info = parse_varint(&self.schema_page, cell_offset)?;
-            let payload_size =
-                usize::try_from(payload_size_info.value).context("Payload size exceeds usize")?;
-
-            let rowid_info = parse_varint(&self.schema_page, payload_size_info.next)?;
-            let payload_start = rowid_info.next;
-            let payload_end = payload_start
-                .checked_add(payload_size)
-                .context("Cell payload range overflow")?;
-            let payload = self
-                .schema_page
-                .get(payload_start..payload_end)
-                .with_context(|| format!("Cell payload {} exceeds page bounds", i))?;
-
-            // record headers begin with their own length in bytes
-            let header_size_info = parse_varint(payload, 0)?;
-            let header_size = usize::try_from(header_size_info.value)
-                .context("Record header size exceeds usize")?;
-            ensure!(
-                header_size <= payload.len(),
-                "Record header larger than payload"
-            );
-
-            // traverse the header varints to capture fields we care about
-            let mut header_cursor = header_size_info.next;
-            let mut value_offset = header_size;
-            let mut record_type: Option<String> = None;
-            let mut table_name: Option<String> = None;
-            let mut root_page: Option<u32> = None;
-            let mut sql: Option<String> = None;
-            let mut column_index = 0usize;
-
-            while header_cursor < header_size {
-                // each serial type describes both the value kind and its byte length
-                let serial_info = parse_varint(payload, header_cursor)?;
-                header_cursor = serial_info.next;
-
-                let length = serial_type_length(serial_info.value)?;
-                let value_end = value_offset
-                    .checked_add(length)
-                    .context("Column value range overflow")?;
-                let value_bytes = payload
-                    .get(value_offset..value_end)
-                    .with_context(|| format!("column {} exceeds payload bounds", column_index))?;
-
-                match column_index {
-                    0 if is_text_serial(serial_info.value) => {
-                        record_type = Some(read_text(value_bytes)?);
-                    }
-                    2 if is_text_serial(serial_info.value) => {
-                        table_name = Some(read_text(value_bytes)?);
-                    }
-                    3 => {
-                        root_page = Some(read_root_page(serial_info.value, length, value_bytes)?);
-                    }
-                    4 if is_text_serial(serial_info.value) => {
-                        sql = Some(read_text(value_bytes)?);
-                    }
-                    _ => {}
-                }
-
-                value_offset = value_end;
-                column_index += 1;
-            }
-
-            if matches!(record_type.as_deref(), Some("table")) {
-                if let (Some(name), Some(root)) = (table_name, root_page) {
+        for (i, cell_offset) in offsets.into_iter().enumerate() {
+            let record = self.decode_schema_record(cell_offset, i)?;
+            if matches!(record.record_type.as_deref(), Some("table")) {
+                if let (Some(name), Some(root)) = (record.tbl_name, record.root_page) {
                     entries.push(SchemaEntry {
                         tbl_name: name,
                         root_page: root,
-                        sql,
+                        sql: record.sql,
                     });
                 }
             }
@@ -185,107 +103,14 @@ impl Database {
 
     // read sqlite_schema and gather metadata for every non-internal index
     fn schema_indexes(&self) -> Result<Vec<IndexEntry>> {
-        ensure!(
-            self.schema_page.get(SCHEMA_BTREE_HEADER_OFF).copied() == Some(TABLE_LEAF_PAGE_FLAG),
-            "Schema root page is not a table leaf"
-        );
-
-        let cell_count_offsets = (
-            SCHEMA_BTREE_HEADER_OFF + BTREE_HEADER_CELL_COUNT_OFF.0,
-            SCHEMA_BTREE_HEADER_OFF + BTREE_HEADER_CELL_COUNT_OFF.1,
-        );
-        let cell_count = usize::from(read_u16_be(
-            &self.schema_page,
-            cell_count_offsets,
-            "schema leaf cell count",
-        )?);
-
+        let offsets = self.schema_leaf_cell_offsets()?;
         let mut entries = Vec::new();
-        for i in 0..cell_count {
-            let pointer_index = SCHEMA_CELL_POINTER_ARRAY_OFF + i * CELL_POINTER_ENTRY_LEN;
-            let cell_offset_bytes = self
-                .schema_page
-                .get(pointer_index..pointer_index + CELL_POINTER_ENTRY_LEN)
-                .with_context(|| format!("cell pointer {} out of range", i))?;
-            let cell_offset = usize::from(u16::from_be_bytes(
-                cell_offset_bytes
-                    .try_into()
-                    .context("Cell pointer length mismatch")?,
-            ));
-
-            let payload_size_info = parse_varint(&self.schema_page, cell_offset)?;
-            let payload_size =
-                usize::try_from(payload_size_info.value).context("Payload size exceeds usize")?;
-
-            let rowid_info = parse_varint(&self.schema_page, payload_size_info.next)?;
-            let payload_start = rowid_info.next;
-            let payload_end = payload_start
-                .checked_add(payload_size)
-                .context("Cell payload range overflow")?;
-            let payload = self
-                .schema_page
-                .get(payload_start..payload_end)
-                .with_context(|| format!("Cell payload {} exceeds page bounds", i))?;
-
-            let header_size_info = parse_varint(payload, 0)?;
-            let header_size = usize::try_from(header_size_info.value)
-                .context("Record header size exceeds usize")?;
-            ensure!(
-                header_size <= payload.len(),
-                "Record header larger than payload"
-            );
-
-            let mut header_cursor = header_size_info.next;
-            let mut value_offset = header_size;
-            let mut record_type: Option<String> = None;
-            let mut index_name: Option<String> = None;
-            let mut table_name: Option<String> = None;
-            let mut root_page: Option<u32> = None;
-            let mut sql: Option<String> = None;
-            let mut column_index = 0usize;
-
-            while header_cursor < header_size {
-                let serial_info = parse_varint(payload, header_cursor)?;
-                header_cursor = serial_info.next;
-
-                let length = serial_type_length(serial_info.value)?;
-                let value_end = value_offset
-                    .checked_add(length)
-                    .context("Column value range overflow")?;
-                let value_bytes = payload
-                    .get(value_offset..value_end)
-                    .with_context(|| format!("column {} exceeds payload bounds", column_index))?;
-
-                match column_index {
-                    0 if is_text_serial(serial_info.value) => {
-                        record_type = Some(read_text(value_bytes)?);
-                    }
-                    1 if is_text_serial(serial_info.value) => {
-                        index_name = Some(read_text(value_bytes)?);
-                    }
-                    2 if is_text_serial(serial_info.value) => {
-                        table_name = Some(read_text(value_bytes)?);
-                    }
-                    3 => {
-                        root_page = Some(read_root_page(serial_info.value, length, value_bytes)?);
-                    }
-                    4 if is_text_serial(serial_info.value) => {
-                        sql = Some(read_text(value_bytes)?);
-                    }
-                    _ => {}
-                }
-
-                value_offset = value_end;
-                column_index += 1;
-            }
-
-            if matches!(record_type.as_deref(), Some("index")) {
-                if let (Some(name), Some(table), Some(root), Some(sql_text)) = (
-                    index_name.clone(),
-                    table_name.clone(),
-                    root_page,
-                    sql.clone(),
-                ) {
+        for (i, cell_offset) in offsets.into_iter().enumerate() {
+            let record = self.decode_schema_record(cell_offset, i)?;
+            if matches!(record.record_type.as_deref(), Some("index")) {
+                if let (Some(name), Some(table), Some(root), Some(sql_text)) =
+                    (record.name, record.tbl_name, record.root_page, record.sql)
+                {
                     let columns = parse_index_columns(&sql_text)?;
                     entries.push(IndexEntry {
                         name,
@@ -299,6 +124,116 @@ impl Database {
 
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(entries)
+    }
+
+    fn schema_leaf_cell_offsets(&self) -> Result<Vec<usize>> {
+        ensure!(
+            self.schema_page.get(SCHEMA_BTREE_HEADER_OFF).copied() == Some(TABLE_LEAF_PAGE_FLAG),
+            "Schema root page is not a table leaf",
+        );
+
+        let cell_count_offsets = (
+            SCHEMA_BTREE_HEADER_OFF + BTREE_HEADER_CELL_COUNT_OFF.0,
+            SCHEMA_BTREE_HEADER_OFF + BTREE_HEADER_CELL_COUNT_OFF.1,
+        );
+        let cell_count = usize::from(read_u16_be(
+            &self.schema_page,
+            cell_count_offsets,
+            "schema leaf cell count",
+        )?);
+
+        let mut offsets = Vec::with_capacity(cell_count);
+        for i in 0..cell_count {
+            let pointer_index = SCHEMA_CELL_POINTER_ARRAY_OFF + i * CELL_POINTER_ENTRY_LEN;
+            let cell_offset_bytes = self
+                .schema_page
+                .get(pointer_index..pointer_index + CELL_POINTER_ENTRY_LEN)
+                .with_context(|| format!("cell pointer {} out of range", i))?;
+            let cell_offset = usize::from(u16::from_be_bytes(
+                cell_offset_bytes
+                    .try_into()
+                    .context("Cell pointer length mismatch")?,
+            ));
+            offsets.push(cell_offset);
+        }
+
+        Ok(offsets)
+    }
+
+    fn decode_schema_record(&self, cell_offset: usize, cell_index: usize) -> Result<SchemaRecord> {
+        let payload_size_info = parse_varint(&self.schema_page, cell_offset)?;
+        let payload_size =
+            usize::try_from(payload_size_info.value).context("Payload size exceeds usize")?;
+
+        let rowid_info = parse_varint(&self.schema_page, payload_size_info.next)?;
+        let payload_start = rowid_info.next;
+        let payload_end = payload_start
+            .checked_add(payload_size)
+            .context("Cell payload range overflow")?;
+        let payload = self
+            .schema_page
+            .get(payload_start..payload_end)
+            .with_context(|| format!("Cell payload {} exceeds page bounds", cell_index))?;
+
+        let header_size_info = parse_varint(payload, 0)?;
+        let header_size =
+            usize::try_from(header_size_info.value).context("Record header size exceeds usize")?;
+        ensure!(
+            header_size <= payload.len(),
+            "Record header larger than payload",
+        );
+
+        let mut header_cursor = header_size_info.next;
+        let mut value_offset = header_size;
+        let mut record_type: Option<String> = None;
+        let mut name: Option<String> = None;
+        let mut table_name: Option<String> = None;
+        let mut root_page: Option<u32> = None;
+        let mut sql: Option<String> = None;
+        let mut column_index = 0usize;
+
+        while header_cursor < header_size {
+            let serial_info = parse_varint(payload, header_cursor)?;
+            header_cursor = serial_info.next;
+
+            let length = serial_type_length(serial_info.value)?;
+            let value_end = value_offset
+                .checked_add(length)
+                .context("Column value range overflow")?;
+            let value_bytes = payload
+                .get(value_offset..value_end)
+                .with_context(|| format!("column {} exceeds payload bounds", column_index))?;
+
+            match column_index {
+                0 if is_text_serial(serial_info.value) => {
+                    record_type = Some(read_text(value_bytes)?);
+                }
+                1 if is_text_serial(serial_info.value) => {
+                    name = Some(read_text(value_bytes)?);
+                }
+                2 if is_text_serial(serial_info.value) => {
+                    table_name = Some(read_text(value_bytes)?);
+                }
+                3 => {
+                    root_page = Some(read_root_page(serial_info.value, length, value_bytes)?);
+                }
+                4 if is_text_serial(serial_info.value) => {
+                    sql = Some(read_text(value_bytes)?);
+                }
+                _ => {}
+            }
+
+            value_offset = value_end;
+            column_index += 1;
+        }
+
+        Ok(SchemaRecord {
+            record_type,
+            name,
+            tbl_name: table_name,
+            root_page,
+            sql,
+        })
     }
 
     pub fn find_index_for_column(&self, table: &str, column: &str) -> Result<Option<IndexEntry>> {

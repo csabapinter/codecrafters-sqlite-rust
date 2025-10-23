@@ -1,5 +1,7 @@
 use anyhow::{bail, ensure, Context, Result};
 
+use crate::sql::tokenizer::{Token, Tokenizer};
+
 // model one row inside sqlite_schema with the bits we need downstream
 #[derive(Clone, Debug)]
 pub struct SchemaEntry {
@@ -41,56 +43,13 @@ pub fn parse_table_columns(sql: &str) -> Result<Vec<ColumnInfo>> {
         "SQL definition is not a CREATE TABLE statement"
     );
 
-    let open_paren = sql
-        .find('(')
-        .context("CREATE TABLE statement missing opening parenthesis")?;
-    let mut depth = 0usize;
-    let mut close_paren = None;
-    for (idx, ch) in sql.char_indices().skip(open_paren + 1) {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                if depth == 0 {
-                    close_paren = Some(idx);
-                    break;
-                } else {
-                    depth -= 1;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let close_paren = close_paren.context("CREATE TABLE statement missing closing parenthesis")?;
-    let content = &sql[open_paren + 1..close_paren];
+    let content = extract_parenthesized_content(sql, "CREATE TABLE")?;
 
     let mut columns = Vec::new();
-    let mut current = String::new();
-    let mut inner_depth = 0usize;
-    for ch in content.chars() {
-        match ch {
-            '(' => {
-                inner_depth += 1;
-                current.push(ch);
-            }
-            ')' => {
-                if inner_depth > 0 {
-                    inner_depth -= 1;
-                }
-                current.push(ch);
-            }
-            ',' if inner_depth == 0 => {
-                if let Some(info) = parse_column_def(&current)? {
-                    columns.push(info);
-                }
-                current.clear();
-            }
-            _ => current.push(ch),
+    for tokens in DefinitionIterator::new(content) {
+        if let Some(info) = parse_column_def(&tokens)? {
+            columns.push(info);
         }
-    }
-
-    if let Some(info) = parse_column_def(&current)? {
-        columns.push(info);
     }
 
     Ok(columns)
@@ -98,18 +57,21 @@ pub fn parse_table_columns(sql: &str) -> Result<Vec<ColumnInfo>> {
 
 // parse the column list from a CREATE INDEX statement
 pub fn parse_index_columns(sql: &str) -> Result<Vec<String>> {
-    let open_paren = sql
-        .find('(')
-        .context("CREATE INDEX statement missing opening parenthesis")?;
-    let close_paren = sql
-        .rfind(')')
-        .context("CREATE INDEX statement missing closing parenthesis")?;
-    let inner = &sql[open_paren + 1..close_paren];
-    let columns = inner
-        .split(',')
-        .map(normalize_identifier)
-        .filter(|name| !name.is_empty())
-        .collect::<Vec<_>>();
+    let inner = extract_parenthesized_content(sql, "CREATE INDEX")?;
+    let mut columns = Vec::new();
+
+    for tokens in DefinitionIterator::new(inner) {
+        if let Some(name) = tokens.iter().find_map(|token| match token {
+            Token::Identifier(text) | Token::Keyword(text) => Some(normalize_identifier(text)),
+            Token::QuotedIdentifier(text) => Some(text.trim().to_string()),
+            _ => None,
+        }) {
+            if !name.is_empty() {
+                columns.push(name);
+            }
+        }
+    }
+
     Ok(columns)
 }
 
@@ -142,53 +104,219 @@ pub fn read_root_page(serial: u64, length: usize, bytes: &[u8]) -> Result<u32> {
 }
 
 // interpret one column definition, filtering out table-level constraints we don’t support here
-fn parse_column_def(def: &str) -> Result<Option<ColumnInfo>> {
-    let trimmed = def.trim();
-    if trimmed.is_empty() {
+fn parse_column_def(tokens: &[Token]) -> Result<Option<ColumnInfo>> {
+    if tokens.is_empty() {
         return Ok(None);
     }
-    let mut tokens = trimmed.split_whitespace();
-    let first = tokens.next().unwrap_or("");
-    // SQLite allows table constraints after the column list; skip those tokens
-    if is_table_constraint(first) {
+
+    if is_table_constraint_tokens(tokens) {
         return Ok(None);
     }
-    let name = normalize_identifier(first);
 
-    let remainder = trimmed[first.len()..].trim();
-    let remainder_tokens: Vec<String> = remainder
-        .split_whitespace()
-        .map(|tok| tok.trim_matches(|c: char| c == ',' || c == '(' || c == ')'))
-        .filter(|tok| !tok.is_empty())
-        .map(|tok| tok.to_string())
-        .collect();
-    let upper_tokens: Vec<String> = remainder_tokens
-        .iter()
-        .map(|tok| tok.to_ascii_uppercase())
-        .collect();
+    let name = match tokens.first().unwrap() {
+        Token::Identifier(text) | Token::Keyword(text) => normalize_identifier(text),
+        Token::QuotedIdentifier(text) => text.trim().to_string(),
+        _ => return Ok(None),
+    };
 
-    let mut is_rowid_alias = false;
-    if let Some(first_type) = upper_tokens.get(0) {
-        if first_type == "INTEGER" {
-            for window in upper_tokens.windows(2) {
-                if window[0] == "PRIMARY" && window[1] == "KEY" {
-                    is_rowid_alias = true;
-                    break;
-                }
+    let mut first_type_checked = false;
+    let mut first_is_integer = false;
+    let mut prev_was_primary = false;
+    let mut has_primary_key = false;
+
+    for token in tokens.iter().skip(1) {
+        if let Some(text) = token_text(token) {
+            if !first_type_checked {
+                first_is_integer = text.eq_ignore_ascii_case("INTEGER");
+                first_type_checked = true;
             }
+            if prev_was_primary && text.eq_ignore_ascii_case("KEY") {
+                has_primary_key = true;
+            }
+            prev_was_primary = text.eq_ignore_ascii_case("PRIMARY");
         }
     }
 
     Ok(Some(ColumnInfo {
         name,
-        is_rowid_alias,
+        is_rowid_alias: first_is_integer && has_primary_key,
     }))
 }
 
-fn is_table_constraint(token: &str) -> bool {
-    let upper = token.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "CONSTRAINT" | "PRIMARY" | "UNIQUE" | "FOREIGN" | "CHECK"
-    )
+fn is_table_constraint_tokens(tokens: &[Token]) -> bool {
+    if tokens.is_empty() {
+        return false;
+    }
+
+    if matches_keyword(&tokens[0], "CONSTRAINT") {
+        return true;
+    }
+
+    if matches_keyword(&tokens[0], "PRIMARY") {
+        return tokens
+            .get(1)
+            .map(|token| matches_keyword(token, "KEY"))
+            .unwrap_or(false);
+    }
+
+    if matches_keyword(&tokens[0], "UNIQUE") {
+        return true;
+    }
+
+    if matches_keyword(&tokens[0], "FOREIGN") {
+        return tokens
+            .get(1)
+            .map(|token| matches_keyword(token, "KEY"))
+            .unwrap_or(false);
+    }
+
+    matches_keyword(&tokens[0], "CHECK")
+}
+
+fn matches_keyword(token: &Token, expected: &str) -> bool {
+    token_text(token)
+        .map(|text| text.eq_ignore_ascii_case(expected))
+        .unwrap_or(false)
+}
+
+fn token_text<'a>(token: &'a Token) -> Option<&'a str> {
+    match token {
+        Token::Identifier(text) | Token::Keyword(text) => Some(text.as_str()),
+        _ => None,
+    }
+}
+
+fn extract_parenthesized_content<'a>(sql: &'a str, context: &str) -> Result<&'a str> {
+    let open_paren = sql
+        .find('(')
+        .with_context(|| format!("{} statement missing opening parenthesis", context))?;
+
+    let mut depth = 0usize;
+    let mut close_paren = None;
+    for (idx, ch) in sql.char_indices().skip(open_paren + 1) {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 {
+                    close_paren = Some(idx);
+                    break;
+                } else {
+                    depth -= 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let close_paren = close_paren
+        .with_context(|| format!("{} statement missing closing parenthesis", context))?;
+
+    Ok(&sql[open_paren + 1..close_paren])
+}
+
+struct DefinitionIterator<'a> {
+    tokens: Tokenizer<'a>,
+    depth: usize,
+}
+
+impl<'a> DefinitionIterator<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            tokens: Tokenizer::new(input),
+            depth: 0,
+        }
+    }
+}
+
+impl<'a> Iterator for DefinitionIterator<'a> {
+    type Item = Vec<Token>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut current = Vec::new();
+
+        while let Some(token) = self.tokens.next() {
+            match token {
+                Token::Comma if self.depth == 0 => {
+                    if current.is_empty() {
+                        continue;
+                    }
+                    return Some(current);
+                }
+                Token::ParenOpen => {
+                    self.depth += 1;
+                    current.push(Token::ParenOpen);
+                }
+                Token::ParenClose => {
+                    if self.depth > 0 {
+                        self.depth -= 1;
+                    }
+                    current.push(Token::ParenClose);
+                }
+                _ => current.push(token),
+            }
+        }
+
+        if current.is_empty() {
+            None
+        } else {
+            Some(current)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_defaults_with_commas() {
+        let sql = r#"
+            CREATE TABLE test (
+                id INTEGER PRIMARY KEY,
+                value TEXT DEFAULT 'a,b',
+                note TEXT DEFAULT '(x,y)'
+            );
+        "#;
+
+        let columns = parse_table_columns(sql).expect("parse succeeds");
+        assert_eq!(columns.len(), 3);
+        assert_eq!(columns[0].name, "id");
+        assert!(columns[0].is_rowid_alias);
+        assert_eq!(columns[1].name, "value");
+        assert!(!columns[1].is_rowid_alias);
+        assert_eq!(columns[2].name, "note");
+    }
+
+    #[test]
+    fn parses_check_expressions() {
+        let sql = r#"
+            CREATE TABLE sample (
+                value TEXT CHECK(value LIKE '%(test)%'),
+                count INTEGER DEFAULT (1 + 2),
+                CONSTRAINT positive CHECK(count > 0)
+            );
+        "#;
+
+        let columns = parse_table_columns(sql).expect("parse succeeds");
+        assert_eq!(columns.len(), 2);
+        assert_eq!(columns[0].name, "value");
+        assert_eq!(columns[1].name, "count");
+    }
+
+    #[test]
+    fn parses_index_columns_with_quoted_identifiers() {
+        let sql = r#"
+            CREATE INDEX idx_sample ON sample ("Value,One", [Other Column], order);
+        "#;
+
+        let columns = parse_index_columns(sql).expect("parse succeeds");
+        assert_eq!(
+            columns,
+            vec![
+                "Value,One".to_string(),
+                "Other Column".to_string(),
+                "ORDER".to_string()
+            ]
+        );
+    }
 }

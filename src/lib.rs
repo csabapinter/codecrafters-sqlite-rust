@@ -1,6 +1,7 @@
 pub mod query;
 pub mod records;
 pub mod schema;
+pub mod sql;
 pub mod storage;
 
 pub use query::{parse_count_query, parse_select_query, Filter, SelectQuery};

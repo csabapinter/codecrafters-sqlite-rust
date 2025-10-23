@@ -75,7 +75,7 @@ fn main() -> Result<()> {
                 let columns = parse_table_columns(sql)?;
 
                 // we only decode each column once even if reused by SELECT/WHERE
-                let mut requested_columns = Vec::<RequestedColumn>::new();
+                let mut requested_columns = Vec::new();
                 let mut index_positions: HashMap<usize, usize> = HashMap::new();
                 let mut select_positions = Vec::with_capacity(select_columns.len());
 
@@ -125,35 +125,37 @@ fn main() -> Result<()> {
                     filter_info = Some((pos, filter_clause.value.clone()));
                 }
 
-                let mut rows: Vec<Vec<Value>> = Vec::new();
-                let mut used_index = false;
-
-                // try to find it with index, if no index, fall back to table scan
-                if let Some(ref filter_clause) = filter {
-                    if let Some(index_entry) =
-                        db.find_index_for_column(&table_name, &filter_clause.column)?
-                    {
-                        if index_entry.columns.len() == 1 {
-                            let rowids = db.scan_index_eq(
-                                index_entry.root_page,
-                                &filter_clause.value,
-                                index_entry.columns.len(),
-                            )?;
-                            for rowid in rowids {
-                                if let Some(row) =
-                                    db.fetch_table_row(entry.root_page, rowid, &requested_columns)?
-                                {
-                                    rows.push(row);
+                let rows = match filter.as_ref() {
+                    Some(filter_clause) => {
+                        if let Some(index_entry) =
+                            db.find_index_for_column(&table_name, &filter_clause.column)?
+                        {
+                            if index_entry.columns.len() == 1 {
+                                let rowids = db.scan_index_eq(
+                                    index_entry.root_page,
+                                    &filter_clause.value,
+                                    index_entry.columns.len(),
+                                )?;
+                                let mut rows = Vec::new();
+                                for rowid in rowids {
+                                    if let Some(row) = db.fetch_table_row(
+                                        entry.root_page,
+                                        rowid,
+                                        &requested_columns,
+                                    )? {
+                                        rows.push(row);
+                                    }
                                 }
+                                rows
+                            } else {
+                                db.select_rows(entry.root_page, &requested_columns)?
                             }
-                            used_index = true;
+                        } else {
+                            db.select_rows(entry.root_page, &requested_columns)?
                         }
                     }
-                }
-
-                if !used_index {
-                    rows = db.select_rows(entry.root_page, &requested_columns)?;
-                }
+                    None => db.select_rows(entry.root_page, &requested_columns)?,
+                };
 
                 // output rows in SELECT column order, reapplying the literal filter if we had to scan
                 for row in rows.into_iter() {

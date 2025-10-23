@@ -1,3 +1,5 @@
+the codecrafters challenge is incomplete, so most of the sqlite features are missing and there are a lot of inpractical assumptions 
+
 some resources I found useful while working on this challenge:
 
 general file format structure diagrams:

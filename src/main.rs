@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use codecrafters_sqlite::{
     parse_count_query, parse_select_query, parse_table_columns, read_u16_be, value_matches_literal,
-    value_to_string, Database, Literal, RequestedColumn, SelectQuery, Value,
+    value_to_string, Database, Literal, RequestedColumn, SelectQuery,
     BTREE_HEADER_CELL_COUNT_OFF,
 };
 
